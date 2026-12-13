@@ -445,7 +445,8 @@ class PW200Client:
     @property
     def live_feedback_available(self) -> bool:
         stamp = self.state.feedback_updated_at
-        return stamp is not None and time.monotonic() - stamp <= 60
+        return (self.is_connected and self.uses_access_mode_feedback
+                and stamp is not None and time.monotonic() - stamp <= 60)
 
     @property
     def physical_gate_closed(self) -> bool | None:
@@ -694,7 +695,17 @@ class PW200Client:
         self._connected.clear()
         self._shadow_subscribed.clear()
         self._last_disconnect_reason = str(reason_code)
-        self.state = replace(self.state, online=False)
+        # Feedback from the previous connection cannot confirm physical
+        # closure or an access mode after reconnecting.
+        if self.state.feedback_updated_at is not None:
+            self.state = replace(
+                self.state, online=False, gate_state=STATE_UNKNOWN,
+                position=None, position_received=False, status_received=False,
+                status_text=None, opening_mode="unknown",
+                feedback_updated_at=None, pedestrian_open_pending=False,
+            )
+        else:
+            self.state = replace(self.state, online=False)
         self._notify()
 
     def _on_message(

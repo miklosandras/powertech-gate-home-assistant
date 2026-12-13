@@ -7,7 +7,7 @@ import types
 import unittest
 from unittest.mock import patch
 
-from test_position_feedback import api, load_entities, make_client, receive
+from test_position_feedback import api, cover, load_entities, make_client, receive, sensor
 
 binary_sensor = load_entities("binary_sensor")
 
@@ -64,6 +64,68 @@ class PhysicalGateClosedTests(unittest.TestCase):
         self.client._connected.clear()
         self.assertFalse(self.entity.available)
         self.assertIsNone(self.entity.is_on)
+
+    def reconnect(self):
+        self.client._on_disconnect(self.client._mqtt, None, None, 0)
+        self.client._on_connect(
+            self.client._mqtt, None, None, types.SimpleNamespace(is_failure=False))
+
+    def test_disconnected_feedback_does_not_confirm_physical_closure(self):
+        self.status("PED CLOSED", 0)
+        self.client._on_disconnect(self.client._mqtt, None, None, 0)
+        self.assertFalse(self.client.live_feedback_available)
+        self.assertIsNone(self.client.physical_gate_closed)
+        full = cover.PowertechPW200Cover(self.client)
+        self.assertIsNone(full.extra_state_attributes["physical_gate_closed"])
+
+    def test_reconnect_requires_new_physical_feedback(self):
+        for source in ("status", "position"):
+            with self.subTest(source=source):
+                self.setUp()
+                full = cover.PowertechPW200Cover(self.client)
+                ped = cover.PowertechPW200PedestrianCover(self.client)
+                position = sensor.PowertechPositionSensor(self.client)
+                with patch.object(api.time, "monotonic", return_value=100):
+                    if source == "status":
+                        self.status("PED CLOSED", 0)
+                    else:
+                        receive(self.client, self.client._topic_position, "0")
+                    self.assertFalse(self.entity.is_on)
+                with patch.object(api.time, "monotonic", return_value=101):
+                    self.reconnect()
+                    self.assertTrue(self.client.is_connected)
+                    self.assertFalse(self.entity.available)
+                    self.assertIsNone(self.entity.is_on)
+                    for entity in (full, ped, position):
+                        self.assertFalse(entity.available)
+                    self.assertIsNone(full.is_closed)
+                    self.assertIsNone(ped.is_closed)
+                    self.assertIsNone(position.native_value)
+                    self.client._on_message(None, None, types.SimpleNamespace(
+                        topic=self.client._topic_position, payload=b"0", retain=True))
+                    self.client._on_message(None, None, types.SimpleNamespace(
+                        topic=self.client._topic_cmd_tx,
+                        payload=b"ACK STATUS:PED CLOSED,0", retain=True))
+                    receive(self.client, self.client._topic_shadow_ok,
+                            '{"state":{"reported":{"DEV STATUS":"00,00,10,00,00,00,00,00,00"}}}')
+                    self.assertFalse(self.entity.available)
+                    self.assertIsNone(full.extra_state_attributes["physical_gate_closed"])
+                    receive(self.client, self.client._topic_position, "40")
+                    self.assertTrue(self.entity.is_on)
+                    self.status("PED CLOSED", 0)
+                    self.assertFalse(self.entity.is_on)
+                self.assertEqual(self.client._mqtt.published, [])
+
+    def test_reconnect_does_not_reuse_previous_access_mode(self):
+        self.status("PED OPENED", 98)
+        self.assertEqual(self.client.state.opening_mode, "full")
+        self.reconnect()
+        receive(self.client, self.client._topic_position, "25")
+        self.assertTrue(self.entity.is_on)
+        self.assertEqual(self.client.state.opening_mode, "unknown")
+        self.assertIsNone(cover.PowertechPW200Cover(self.client).is_closed)
+        self.assertIsNone(cover.PowertechPW200PedestrianCover(self.client).is_closed)
+        self.assertEqual(self.client._mqtt.published, [])
 
     def test_bad_retained_and_shadow_updates_cannot_confirm_closure(self):
         self.status("SINGLE STOPPED", 25)
