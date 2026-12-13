@@ -155,6 +155,38 @@ class PollerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.poller.interval(), 20)
         self.assertFalse(self.poller.waiting)
 
+    async def test_executor_exception_clears_waiting_and_backs_off(self):
+        calls = []
+        notifications = []
+        delays = []
+        self.client.add_listener(lambda: notifications.append(self.poller.snapshot()))
+
+        async def failing_executor(method):
+            calls.append((method, self.poller.waiting))
+            raise RuntimeError("synthetic-private-detail")
+
+        async def stop(duration):
+            delays.append(duration)
+            raise asyncio.CancelledError
+
+        self.poller.sleep = stop
+        with self.assertLogs(type(self.poller).__module__, level="WARNING") as logs:
+            with self.assertRaises(asyncio.CancelledError):
+                await self.poller.run(failing_executor)
+
+        expected = {"waiting": False, "requests": 0, "responses": 0,
+                    "consecutive_failures": 1}
+        self.assertEqual(calls, [(self.client.request_fresh_system_status, True)])
+        self.assertEqual(self.poller.snapshot(), expected)
+        self.assertEqual(notifications, [expected])
+        self.assertEqual(delays, [20.0])
+        self.assertEqual(self.client._mqtt.published, [])
+        self.assertEqual(
+            logs.output,
+            [f"WARNING:{type(self.poller).__module__}:"
+             "Powertech status poll failed (RuntimeError)"],
+        )
+
     async def test_fast_window_is_bounded_and_resets_after_closed(self):
         self.client.state = replace(self.client.state, status_received=True,
                                     feedback_updated_at=api.time.monotonic(), gate_state=api.STATE_OPEN)
