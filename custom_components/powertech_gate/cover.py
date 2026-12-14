@@ -71,6 +71,8 @@ class _PW200BaseCover(CoverEntity):
     @property
     def available(self) -> bool:
         """Covers follow the live MQTT connection, just like diagnostics."""
+        if self._client.state.feedback_metadata_invalid:
+            return False
         if self._client.uses_access_mode_feedback:
             return self._client.is_connected and self._client.live_feedback_available
         return self._client.is_connected
@@ -152,6 +154,8 @@ class PowertechPW200Cover(
     def is_closed(
         self,
     ) -> bool | None:
+        if self._client.state.feedback_metadata_invalid:
+            return None
         if self._client.uses_access_mode_feedback:
             return self._access_mode_closed("full")
         if self._client.uses_position_feedback and self._client.state.position_received:
@@ -186,6 +190,8 @@ class PowertechPW200Cover(
 
     @property
     def is_opening(self) -> bool:
+        if self._client.state.feedback_metadata_invalid:
+            return False
         if self._client.uses_access_mode_feedback:
             return self._access_mode_moving("full", STATE_OPENING)
         if self._client.uses_position_feedback and self._client.state.position_received:
@@ -200,6 +206,8 @@ class PowertechPW200Cover(
 
     @property
     def is_closing(self) -> bool:
+        if self._client.state.feedback_metadata_invalid:
+            return False
         if self._client.uses_access_mode_feedback:
             return self._access_mode_moving("full", STATE_CLOSING)
         if self._client.uses_position_feedback and self._client.state.position_received:
@@ -274,6 +282,8 @@ class PowertechPW200PedestrianCover(
         events to supersede an opening ACK. Other models prefer explicit ACKs before
         falling back to the shared gate state/position.
         """
+        if self._client.state.feedback_metadata_invalid:
+            return None
         if self._client.uses_access_mode_feedback:
             return self._access_mode_closed("pedestrian")
         if self._client.uses_position_feedback:
@@ -317,6 +327,8 @@ class PowertechPW200PedestrianCover(
 
     @property
     def is_opening(self) -> bool:
+        if self._client.state.feedback_metadata_invalid:
+            return False
         if self._client.uses_access_mode_feedback:
             return self._access_mode_moving("pedestrian", STATE_OPENING)
         if self._client.uses_position_feedback and self._client.state.position_received:
@@ -328,6 +340,8 @@ class PowertechPW200PedestrianCover(
 
     @property
     def is_closing(self) -> bool:
+        if self._client.state.feedback_metadata_invalid:
+            return False
         if self._client.uses_access_mode_feedback:
             return self._access_mode_moving("pedestrian", STATE_CLOSING)
         if self._client.uses_position_feedback and self._client.state.position_received:

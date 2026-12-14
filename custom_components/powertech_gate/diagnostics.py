@@ -102,7 +102,10 @@ async def async_get_config_entry_diagnostics(
         access_mode_feedback and connected and client.live_feedback_available
         and state is client.state
     )
-    if not access_mode_feedback:
+    metadata_invalid = state.feedback_metadata_invalid
+    if metadata_invalid:
+        feedback_state = "unavailable"
+    elif not access_mode_feedback:
         feedback_state = "not_applicable"
     elif live_feedback_available:
         feedback_state = "fresh"
@@ -110,7 +113,7 @@ async def async_get_config_entry_diagnostics(
         feedback_state = "unavailable"
     else:
         feedback_state = "stale"
-    hide_feedback = access_mode_feedback and not live_feedback_available
+    hide_feedback = metadata_invalid or (access_mode_feedback and not live_feedback_available)
 
     config_entry = _safe_config(entry.data)
 
@@ -135,6 +138,7 @@ async def async_get_config_entry_diagnostics(
             "status_text": None if hide_feedback else state.status_text,
             "opening_mode": "unknown" if hide_feedback else state.opening_mode,
             "feedback_state": feedback_state,
+            "feedback_metadata_invalid": metadata_invalid,
             "live_feedback_available": live_feedback_available,
             "raw_status": state.raw_status,
             "mqtt_connected": connected,
