@@ -90,7 +90,10 @@ class PhysicalGateClosedTests(unittest.TestCase):
                         self.status("PED CLOSED", 0)
                     else:
                         receive(self.client, self.client._topic_position, "0")
-                    self.assertFalse(self.entity.is_on)
+                    if source == "status":
+                        self.assertFalse(self.entity.is_on)
+                    else:
+                        self.assertIsNone(self.entity.is_on)
                 with patch.object(api.time, "monotonic", return_value=101):
                     self.reconnect()
                     self.assertTrue(self.client.is_connected)
@@ -195,10 +198,79 @@ class PhysicalGateClosedTests(unittest.TestCase):
                 '{"state":{"reported":{"DEV STATUS":"00,00,10,00,00,00,00,00,00"}}}')
         self.assertTrue(self.entity.is_on)
 
-    def test_fresh_position_event_uses_existing_physical_feedback(self):
+    def test_fresh_position_event_requires_closed_status_at_zero(self):
         receive(self.client, self.client._topic_position, "40")
         self.assertTrue(self.entity.is_on)
         receive(self.client, self.client._topic_position, "0")
+        self.assertIsNone(self.entity.is_on)
+        self.assertIsNone(self.client.physical_gate_closed)
+        self.status("PED CLOSED", 0)
+        self.assertFalse(self.entity.is_on)
+
+    def test_zero_position_cannot_override_nonclosed_status(self):
+        for status, position in (("PED OPENING", 0), ("PED CLOSING", 0),
+                                 ("PED STOPPED", 0), ("SINGLE STOPPED", 25),
+                                 ("PED OPENED", 98)):
+            with self.subTest(status=status):
+                self.setUp()
+                full = cover.PowertechPW200Cover(self.client)
+                ped = cover.PowertechPW200PedestrianCover(self.client)
+                self.status(status, position)
+                self.assertTrue(self.entity.is_on)
+                # Repeated zero events cannot establish closure even after
+                # the first event has cleared the previous direction.
+                for _ in range(2):
+                    receive(self.client, self.client._topic_position, "0")
+                    self.assertIsNone(self.entity.is_on)
+                    self.assertIsNone(full.is_closed)
+                    self.assertIsNone(ped.is_closed)
+                    self.assertIsNone(full.extra_state_attributes["physical_gate_closed"])
+                    self.assertEqual(full.extra_state_attributes["physical_gate_state"], "unknown")
+                self.status(status, position)
+                self.assertTrue(self.entity.is_on)
+                self.status("PED CLOSED", 0)
+                self.assertFalse(self.entity.is_on)
+                self.assertTrue(full.is_closed)
+                self.assertTrue(ped.is_closed)
+                self.assertEqual(self.client._mqtt.published, [])
+
+    def test_zero_position_without_status_or_after_reconnect_is_unknown(self):
+        for reconnect in (False, True):
+            with self.subTest(reconnect=reconnect):
+                self.setUp()
+                if reconnect:
+                    self.status("PED CLOSED", 0)
+                    self.reconnect()
+                receive(self.client, self.client._topic_position, "0")
+                self.assertIsNone(self.entity.is_on)
+                self.assertIsNone(self.client.physical_gate_closed)
+                self.assertTrue(self.entity.available)
+                self.status("PED CLOSED", 0)
+                self.assertFalse(self.entity.is_on)
+
+    def test_consistent_zero_preserves_but_does_not_extend_closed_status(self):
+        with patch.object(api.time, "monotonic", return_value=100):
+            self.status("PED CLOSED", 1)
+        with patch.object(api.time, "monotonic", return_value=159):
+            receive(self.client, self.client._topic_position, "0")
+            self.assertFalse(self.entity.is_on)
+            self.assertEqual(self.client.state.feedback_updated_at, 100)
+            self.assertEqual(self.client.state.position, 0)
+        with patch.object(api.time, "monotonic", return_value=161):
+            self.assertIsNone(self.entity.is_on)
+            receive(self.client, self.client._topic_position, "0")
+            self.assertIsNone(self.entity.is_on)
+            self.status("PED CLOSED", 0)
+            self.assertFalse(self.entity.is_on)
+
+    def test_nonzero_after_closed_status_invalidates_closure(self):
+        self.status("PED CLOSED", 0)
+        self.assertFalse(self.entity.is_on)
+        receive(self.client, self.client._topic_position, "40")
+        self.assertTrue(self.entity.is_on)
+        receive(self.client, self.client._topic_position, "0")
+        self.assertIsNone(self.entity.is_on)
+        self.status("PED CLOSED", 0)
         self.assertFalse(self.entity.is_on)
 
     def test_unsupported_model_or_uart_unavailable(self):

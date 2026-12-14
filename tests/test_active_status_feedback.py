@@ -115,7 +115,7 @@ class ActiveFeedbackTests(unittest.TestCase):
         self.assertFalse(self.full.available)
         self.assertEqual(self.client.system_status_generation, 0)
 
-    def test_position_events_clear_old_direction_and_close_both_modes(self):
+    def test_position_events_clear_old_direction_and_require_closed_status(self):
         self.status("PED OPENED", 98)
         self.status("PED CLOSING", 82)
         receive(self.client, self.client._topic_position, "40")
@@ -123,6 +123,9 @@ class ActiveFeedbackTests(unittest.TestCase):
         self.assertTrue(self.ped.is_closed)
         self.assertFalse(self.full.is_closing)
         receive(self.client, self.client._topic_position, "0")
+        self.assertIsNone(self.full.is_closed)
+        self.assertIsNone(self.ped.is_closed)
+        self.status("PED CLOSED", 0)
         self.assertTrue(self.full.is_closed)
         self.assertTrue(self.ped.is_closed)
 
@@ -249,7 +252,7 @@ class PollerTests(unittest.IsolatedAsyncioTestCase):
 
         async def pending_executor(method):
             await self.clock.sleep(50)
-            receive(self.client, self.client._topic_position, "0")
+            receive(self.client, self.client._topic_cmd_tx, "ACK STATUS:PED CLOSED,0")
             await self.clock.sleep(25)
             self.assertTrue(full.available)
             await self.clock.sleep(40)
@@ -318,6 +321,22 @@ class PollerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(writes), 4)
         self.assertAlmostEqual(writes[-1][0], 135.1)
         self.assertFalse(writes[-1][1])
+        self.assertEqual(self.client._mqtt.published, [])
+
+    async def test_unconfirmed_zero_does_not_end_bounded_fast_window(self):
+        with patch.object(api, "time", types.SimpleNamespace(monotonic=self.clock)):
+            receive(self.client, self.client._topic_cmd_tx, "ACK STATUS:PED CLOSING,5")
+            self.assertEqual(self.poller.interval(), 2)
+            self.clock.now = 1
+            receive(self.client, self.client._topic_position, "0")
+            self.assertIsNone(self.client.physical_gate_closed)
+            self.assertEqual(self.poller.interval(), 2)
+            self.clock.now = 91
+            receive(self.client, self.client._topic_position, "0")
+            self.assertEqual(self.poller.interval(), 10)
+            receive(self.client, self.client._topic_cmd_tx, "ACK STATUS:PED CLOSED,0")
+            self.assertEqual(self.poller.interval(), 10)
+            self.assertIsNone(self.poller.active_since)
         self.assertEqual(self.client._mqtt.published, [])
 
     async def test_fast_window_is_bounded_and_resets_after_closed(self):
