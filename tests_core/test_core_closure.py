@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+from types import SimpleNamespace
 
 from homeassistant.helpers import entity_registry as er
 
@@ -170,3 +171,103 @@ async def test_invalid_reported_metadata_withdraws_closure_until_new_read(hass, 
     assert not transport.rejected
     assert all("PRIVATE_" not in record.getMessage() for record in caplog.records
                if record.name == api.__name__)
+
+async def test_invalid_legacy_shadow_status_withdraws_closure(hass, monkeypatch, caplog):
+    """Malformed shadow status cannot establish closure or validate the protocol."""
+    caplog.set_level(logging.DEBUG, logger=api.__name__)
+    entry, client, (transport,) = await setup_test_gate(
+        hass, monkeypatch, {"device_type": "PS20088D"},
+    )
+    await connect(hass, transport)
+    registry = er.async_get(hass)
+    ids = (
+        registry.async_get_entity_id("cover", DOMAIN, f"{THING}_gate"),
+        registry.async_get_entity_id("cover", DOMAIN, f"{THING}_pedestrian_gate"),
+    )
+    assert all(ids)
+
+    async def shadow(reported):
+        await receive(hass, transport, client._topic_shadow_ok,
+                      json.dumps({"state": {"reported": reported}}))
+
+    def assert_states(expected):
+        assert [hass.states.get(entity_id).state for entity_id in ids] == expected
+
+    await shadow({"DEV INFO": "P200,PS20088D,V02", "DEV STATUS": "00,00,00,00"})
+    assert_states(["closed", "closed"])
+    await shadow({"Connected": True})
+    assert await hass.async_add_executor_job(client.wait_for_shadow_capabilities, 0.01) == (
+        True, client._shadow_capabilities()
+    )
+    await receive(hass, transport, client._topic_cmd_tx, "ACK PED CLOSE")
+    for value in ("00,00,100,00", "00,00,00,00,PRIVATE_INVALID_STATUS", None):
+        await shadow({"DEV STATUS": value})
+        assert_states(["unknown", "unknown"])
+        assert client.state.position is None
+        assert client.state.raw_status is None
+        assert not client._shadow_capabilities()["dev_status"]
+        await shadow({"Connected": True})
+        assert_states(["unknown", "unknown"])
+        diagnostic = (await async_get_config_entry_diagnostics(hass, entry))["device"]
+        assert "PRIVATE_" not in json.dumps(diagnostic)
+        assert diagnostic["position"] is None
+        # Exercise the actual passive validation timeout without a real delay.
+        clock = SimpleNamespace(now=100.)
+        clock.monotonic = lambda: clock.now
+        clock.sleep = lambda delay: setattr(clock, "now", clock.now + delay)
+        with monkeypatch.context() as context:
+            context.setattr(api, "time", clock)
+            valid, capabilities = await hass.async_add_executor_job(
+                client.wait_for_shadow_capabilities, 0.01,
+            )
+        assert not valid and not capabilities["dev_status"]
+        await shadow({"DEV STATUS": "00,00,00,80"})
+        assert_states(["open", "open"])
+    assert not transport.rejected
+    assert all(topic.endswith("/shadow/get") for topic, _ in transport.publishes)
+    assert all("PRIVATE_" not in record.getMessage() for record in caplog.records
+               if record.name == api.__name__)
+
+
+async def test_invalid_shadow_status_does_not_refresh_independent_closure(hass, monkeypatch):
+    """PS19001 closure needs independent, fresh physical observations."""
+    async def pause_background_poll(self, executor):
+        await asyncio.Future()
+
+    monkeypatch.setattr(api.StatusPoller, "_poll", pause_background_poll)
+    _, client, (transport,) = await setup_test_gate(hass, monkeypatch)
+    await connect(hass, transport)
+    await discover_uart(hass, transport)
+    registry = er.async_get(hass)
+    entity_id = registry.async_get_entity_id(
+        "binary_sensor", DOMAIN, f"{THING}_physical_gate_closed",
+    )
+    assert entity_id
+
+    async def shadow(value):
+        await receive(hass, transport, client._topic_shadow_ok,
+                      json.dumps({"state": {"reported": {"DEV STATUS": value}}}))
+
+    published = tuple(transport.publishes)
+    await shadow("00,00,100,00")
+    assert hass.states.get(entity_id).state == "unavailable"
+    assert client.state.position is None
+    assert client.state.raw_status is None
+    assert await hass.async_add_executor_job(client.request_fresh_system_status)
+    await receive(hass, transport, client._topic_cmd_tx, "ACK STATUS:PED CLOSED,0")
+    assert hass.states.get(entity_id).state == "off"
+    stamp = client.state.feedback_updated_at
+    await shadow("PRIVATE_INVALID_STATUS")
+    assert hass.states.get(entity_id).state == "off"
+    assert client.state.feedback_updated_at == stamp
+    assert client.state.raw_status is None
+    assert client.physical_gate_closed is True
+    with monkeypatch.context() as context:
+        context.setattr(api, "time", SimpleNamespace(
+            monotonic=lambda: stamp + api.FEEDBACK_MAX_AGE + 1,
+        ))
+        await shadow("00,00,00,00")
+        assert hass.states.get(entity_id).state == "unavailable"
+        assert client.physical_gate_closed is None
+    assert tuple(transport.publishes[:-1]) == published
+    assert not transport.rejected

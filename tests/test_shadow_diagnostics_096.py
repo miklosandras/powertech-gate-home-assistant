@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import types
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -151,6 +152,59 @@ class ShadowDiagnosticsTests(unittest.TestCase):
         self.assertTrue(capabilities['dev_info'])
         self.assertTrue(capabilities['dev_status'])
         self.assertEqual(self.client._shadow_get_accepted, 1)
+
+    def test_status_decoder_rejects_non_byte_tokens(self):
+        invalid = (None, True, 0, [], {}, "", "00,00,00", "00,00,00,100",
+                   "00,00,100,00", "00,00,-100,00", "00,00,+0,00",
+                   "00,00,0x0,00", "00,00,0_0,00", "00,00,０,00",
+                   "00,00,00,00,", "00,00,00,00,100",
+                   "00,00,00,00,PRIVATE_INVALID_STATUS")
+        for value in invalid:
+            with self.subTest(value=value):
+                self.assertEqual(api.PW200Client.decode_gate_state(value), api.STATE_UNKNOWN)
+        for value, expected in (
+            ("00,00,00,00", api.STATE_CLOSED),
+            ("00,00,00,80", api.STATE_OPEN),
+            ("0, a, 40, 0", api.STATE_CLOSING),
+            ("00,00,50,80,00,00,00,00,00", api.STATE_PARTIAL_OPENING),
+            ("80,00,00,00", api.STATE_FACTORY),
+            ("00,00,30,00", api.STATE_PARTIAL_OPEN),
+            ("00,00,60,80", api.STATE_STOPPED),
+            ("00,00,40,80", api.STATE_OPENING),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(api.PW200Client.decode_gate_state(value), expected)
+
+    def test_only_valid_status_enables_passive_validation(self):
+        self.client._connected.set()
+        def shadow(reported):
+            self.client._on_message(self.mqtt, None, types.SimpleNamespace(
+                topic=self.client._topic_shadow_ok,
+                payload=json.dumps({"state": {"reported": reported}}).encode(),
+            ))
+
+        shadow({"DEV INFO": "P190,PS20088D,V02", "DEV STATUS": "00,00,00,80"})
+        self.assertTrue(self.client.wait_for_shadow_capabilities(0.01)[0])
+        shadow({"Connected": True})
+        self.assertTrue(self.client.wait_for_shadow_capabilities(0.01)[0])
+
+        for value in ("00,00,100,00", "PRIVATE_INVALID_STATUS", "", None, False, []):
+            with self.subTest(value=value):
+                with self.assertLogs(api.__name__, level="DEBUG") as captured:
+                    shadow({"DEV STATUS": value})
+                self.assertIsNone(self.client.state.raw_status)
+                self.assertTrue(any(record.levelname == "WARNING" for record in captured.records))
+                self.assertNotIn("PRIVATE_", " ".join(captured.output))
+                with patch.object(api.time, "monotonic", side_effect=[100., 101., 102., 131.]):
+                    with patch.object(api.time, "sleep"), self.assertLogs(api.__name__, level="WARNING"):
+                        valid, capabilities = self.client.wait_for_shadow_capabilities(0.01)
+                self.assertFalse(valid)
+                self.assertFalse(capabilities["dev_status"])
+                shadow({"Connected": False})
+                self.assertFalse(self.client._shadow_capabilities()["dev_status"])
+                shadow({"DEV STATUS": "00,00,00,80"})
+                self.assertTrue(self.client.wait_for_shadow_capabilities(0.01)[0])
+        self.assertEqual(self.mqtt.published, [])
 
     def test_get_rejected_logs_only_numeric_code(self):
         msg = types.SimpleNamespace(
