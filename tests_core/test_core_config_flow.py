@@ -42,10 +42,10 @@ def candidate_removed(pair):
     return not Path(pair[0]).parent.exists()
 
 
-async def setup_old_entry(hass, monkeypatch):
+async def setup_old_entry(hass, monkeypatch, tmp_path):
     """Load legacy credential paths and a custom CA with real synthetic files."""
     def create_files():
-        directory = Path(hass.config.path("powertech_gate", "accounts", THING))
+        directory = tmp_path / "powertech_gate" / "accounts" / THING
         directory.mkdir(parents=True)
         cert, key, ca = (directory / name for name in ("client.crt.pem", "client.key.pem", "ca.pem"))
         for path, content in ((cert, OLD_CERTIFICATE), (key, OLD_KEY), (ca, "SYNTHETIC_CA")):
@@ -69,9 +69,14 @@ async def setup_old_entry(hass, monkeypatch):
 
 
 def install_account_fakes(
-    monkeypatch, *, model="PS19001", pin=True, valid=True, existing=None, tls_error=False,
+    monkeypatch, tmp_path, *, model="PS19001", pin=True, valid=True, existing=None, tls_error=False,
 ):
     """Use real discovery and candidate shadow parsing without any external I/O."""
+    # The official newer Core fixture may reuse its config directory. Give
+    # each scenario a private credential root while preserving legacy layout.
+    base = tmp_path / "powertech_gate" / "accounts"
+    monkeypatch.setattr(config_flow.PowertechPW200ConfigFlow, "_credentials_base",
+                        lambda _flow: str(base))
     login = Mock(return_value=TOKEN)
     request = Mock(return_value={"admin_devices": [{
         "uuid": THING, "device_type": model, "endpoint": ENDPOINT,
@@ -187,10 +192,10 @@ def assert_candidate_stopped(transport):
     assert not transport.rejected
 
 
-async def test_account_config_flow_requires_correct_pin(hass, monkeypatch, caplog):
+async def test_account_config_flow_requires_correct_pin(hass, monkeypatch, caplog, tmp_path):
     """No config entry until the real shadow PIN is matched."""
     caplog.set_level(logging.DEBUG, logger=config_flow.__name__)
-    login, request, provision, validate_files, transports = install_account_fakes(monkeypatch)
+    login, request, provision, validate_files, transports = install_account_fakes(monkeypatch, tmp_path)
     result = await account_flow(hass)
     assert result["type"] == FlowResultType.FORM and result["step_id"] == "pin"
     assert not hass.config_entries.async_entries(DOMAIN)
@@ -231,10 +236,10 @@ async def test_account_config_flow_requires_correct_pin(hass, monkeypatch, caplo
         assert marker not in logs
 
 
-async def test_unknown_model_without_pin_is_experimental(hass, monkeypatch):
+async def test_unknown_model_without_pin_is_experimental(hass, monkeypatch, tmp_path):
     """Keep the existing no-PIN policy, without exposing a pedestrian cover."""
     _, _, provision, _, transports = install_account_fakes(
-        monkeypatch, model="UNKNOWN_TEST_MODEL", pin=False,
+        monkeypatch, tmp_path, model="UNKNOWN_TEST_MODEL", pin=False,
     )
     result = await account_flow(hass)
     assert result["type"] == FlowResultType.CREATE_ENTRY
@@ -262,9 +267,9 @@ async def test_unknown_model_without_pin_is_experimental(hass, monkeypatch):
     assert not loaded.rejected
 
 
-async def test_missing_shadow_status_rejects_candidate(hass, monkeypatch):
+async def test_missing_shadow_status_rejects_candidate(hass, monkeypatch, tmp_path):
     """Actual protocol-validation timeout never creates an entry."""
-    _, _, provision, _, transports = install_account_fakes(monkeypatch, valid=False)
+    _, _, provision, _, transports = install_account_fakes(monkeypatch, tmp_path, valid=False)
     result = await account_flow(hass)
     assert result["type"] == FlowResultType.ABORT
     assert result["reason"] == "unsupported_protocol"
@@ -315,12 +320,12 @@ async def assert_old_entry_unchanged(hass, entry, data, options, transport):
     assert entry.state is ConfigEntryState.LOADED and not transport.stopped
 
 
-async def test_reconfigure_pin_preserves_entry_until_verified(hass, monkeypatch):
+async def test_reconfigure_pin_preserves_entry_until_verified(hass, monkeypatch, tmp_path):
     """Actual synthetic files survive wrong PIN; correct PIN switches and reloads."""
-    entry, _, transports = await setup_old_entry(hass, monkeypatch)
+    entry, _, transports = await setup_old_entry(hass, monkeypatch, tmp_path)
     original_data = dict(entry.data)
     original_options = dict(entry.options)
-    _, _, provision, validate_files, _ = install_account_fakes(monkeypatch, existing=transports)
+    _, _, provision, validate_files, _ = install_account_fakes(monkeypatch, tmp_path, existing=transports)
     manager = hass.config_entries.flow
     result = await start_reconfigure(hass, entry)
     assert result["type"] == FlowResultType.FORM and result["step_id"] == "pin"
@@ -358,11 +363,11 @@ async def test_reconfigure_pin_preserves_entry_until_verified(hass, monkeypatch)
     assert all(not transport.rejected for transport in transports)
 
 
-async def test_reconfigure_abort_discards_only_candidate(hass, monkeypatch):
+async def test_reconfigure_abort_discards_only_candidate(hass, monkeypatch, tmp_path):
     """A cancelled PIN form does not alter the loaded entry or its files."""
-    entry, _, transports = await setup_old_entry(hass, monkeypatch)
+    entry, _, transports = await setup_old_entry(hass, monkeypatch, tmp_path)
     data, options = dict(entry.data), dict(entry.options)
-    _, _, provision, _, _ = install_account_fakes(monkeypatch, existing=transports)
+    _, _, provision, _, _ = install_account_fakes(monkeypatch, tmp_path, existing=transports)
     result = await start_reconfigure(hass, entry)
     assert result["step_id"] == "pin"
     pair, = provision.pairs
@@ -376,12 +381,12 @@ async def test_reconfigure_abort_discards_only_candidate(hass, monkeypatch):
 
 
 @pytest.mark.parametrize("tls_error", [False, True])
-async def test_reconfigure_failed_validation_discards_candidate(hass, monkeypatch, tls_error):
+async def test_reconfigure_failed_validation_discards_candidate(hass, monkeypatch, tls_error, tmp_path):
     """Both protocol rejection and TLS validation failure preserve old files."""
-    entry, _, transports = await setup_old_entry(hass, monkeypatch)
+    entry, _, transports = await setup_old_entry(hass, monkeypatch, tmp_path)
     data, options = dict(entry.data), dict(entry.options)
     _, _, provision, _, _ = install_account_fakes(
-        monkeypatch, existing=transports, valid=False, tls_error=tls_error,
+        monkeypatch, tmp_path, existing=transports, valid=False, tls_error=tls_error,
     )
     result = await start_reconfigure(hass, entry)
     assert result["type"] == FlowResultType.ABORT
@@ -394,12 +399,12 @@ async def test_reconfigure_failed_validation_discards_candidate(hass, monkeypatc
         assert_candidate_stopped(transports[1])
 
 
-async def test_reconfigure_without_pin_reloads_after_valid_shadow(hass, monkeypatch):
+async def test_reconfigure_without_pin_reloads_after_valid_shadow(hass, monkeypatch, tmp_path):
     """Keep the existing no-PIN policy, but reload only after validation."""
-    entry, _, transports = await setup_old_entry(hass, monkeypatch)
+    entry, _, transports = await setup_old_entry(hass, monkeypatch, tmp_path)
     old_pair = (entry.data["cert_path"], entry.data["key_path"])
     options = dict(entry.options)
-    _, _, provision, _, _ = install_account_fakes(monkeypatch, existing=transports, pin=False)
+    _, _, provision, _, _ = install_account_fakes(monkeypatch, tmp_path, existing=transports, pin=False)
     result = await start_reconfigure(hass, entry)
     assert result["type"] == FlowResultType.ABORT and result["reason"] == "reconfigure_successful"
     await hass.async_block_till_done()
@@ -416,9 +421,9 @@ async def test_reconfigure_without_pin_reloads_after_valid_shadow(hass, monkeypa
 
 
 @pytest.mark.parametrize("remove_flow", [False, True])
-async def test_account_abort_during_preparation_cleans_after_validation(hass, monkeypatch, remove_flow):
+async def test_account_abort_during_preparation_cleans_after_validation(hass, monkeypatch, remove_flow, tmp_path):
     """Request cancellation or flow removal must not create an entry."""
-    _, _, provision, _, transports = install_account_fakes(monkeypatch)
+    _, _, provision, _, transports = install_account_fakes(monkeypatch, tmp_path)
     ready = asyncio.Event()
     proceed = asyncio.Event()
     original_validate = config_flow.PowertechPW200ConfigFlow._async_validate_candidate
