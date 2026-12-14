@@ -246,7 +246,7 @@ class PhysicalGateClosedTests(unittest.TestCase):
     def test_discovery_waits_for_validated_metadata_and_adds_only_once(self):
         listeners, removals, entities = [], [], []
         self.client.add_listener = lambda listener: (listeners.append(listener) or (lambda: listeners.remove(listener)))
-        entry = types.SimpleNamespace(entry_id="test", async_on_unload=removals.append)
+        entry = types.SimpleNamespace(entry_id="test", state="loaded", async_on_unload=removals.append)
         hass = types.SimpleNamespace(data={"powertech_gate": {"test": self.client}})
         self.client.state.uart_version = None
         asyncio.run(binary_sensor.async_setup_entry(hass, entry, entities.extend))
@@ -267,7 +267,7 @@ class PhysicalGateClosedTests(unittest.TestCase):
     def test_other_model_has_no_entity(self):
         self.client.device_type = "PS20088D"
         self.client.add_listener = lambda listener: lambda: None
-        entry = types.SimpleNamespace(entry_id="test", async_on_unload=lambda fn: None)
+        entry = types.SimpleNamespace(entry_id="test", state="loaded", async_on_unload=lambda fn: None)
         hass = types.SimpleNamespace(data={"powertech_gate": {"test": self.client}})
         entities = []
         asyncio.run(binary_sensor.async_setup_entry(hass, entry, entities.extend))

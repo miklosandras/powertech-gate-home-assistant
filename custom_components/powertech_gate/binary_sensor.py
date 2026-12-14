@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass, BinarySensorEntity
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -25,6 +25,10 @@ async def async_setup_entry(
     def discover() -> None:
         """UART metadata may arrive after platform setup."""
         nonlocal added
+        # Entry unload callbacks run after the platforms are unloaded. Do
+        # not schedule a new entity while the platform is being torn down.
+        if entry.state not in (ConfigEntryState.SETUP_IN_PROGRESS, ConfigEntryState.LOADED):
+            return
         if not added and client.uses_access_mode_feedback:
             added = True
             async_add_entities([PowertechGateStateSensor(client)])

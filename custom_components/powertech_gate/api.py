@@ -555,11 +555,17 @@ class PW200Client:
         self,
         listener: Callable[[], None],
     ) -> Callable[[], None]:
-        """Register a state listener."""
-        self._listeners.add(listener)
+        """Register a state listener with an independently cancellable callback."""
+        def notify_if_registered() -> None:
+            # The MQTT thread may already have queued a callback when HA
+            # removes an entity or unloads an entry. Do not deliver it then.
+            if notify_if_registered in self._listeners:
+                listener()
+
+        self._listeners.add(notify_if_registered)
 
         def remove() -> None:
-            self._listeners.discard(listener)
+            self._listeners.discard(notify_if_registered)
 
         return remove
 

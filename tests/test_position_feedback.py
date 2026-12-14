@@ -27,7 +27,7 @@ def receive(client, topic, payload):
     ))
 
 
-def load_entities(filename):
+def load_entities(filename, entity_base=object):
     """Stub HA's entity scaffolding only; exercise the actual entity properties."""
     modules = {}
     for name in ("homeassistant", "homeassistant.components", "homeassistant.components.cover",
@@ -38,13 +38,17 @@ def load_entities(filename):
                  "powertech_gate.const", "powertech_gate.device"):
         modules[name] = types.ModuleType(name)
     cover = modules["homeassistant.components.cover"]
-    cover.CoverEntity = object
+    cover.CoverEntity = entity_base
     cover.CoverDeviceClass = types.SimpleNamespace(GATE="gate")
     cover.CoverEntityFeature = types.SimpleNamespace(OPEN=1, CLOSE=2, STOP=4)
-    modules["homeassistant.components.sensor"].SensorEntity = object
-    modules["homeassistant.components.binary_sensor"].BinarySensorEntity = object
+    modules["homeassistant.components.sensor"].SensorEntity = entity_base
+    modules["homeassistant.components.binary_sensor"].BinarySensorEntity = entity_base
     modules["homeassistant.components.binary_sensor"].BinarySensorDeviceClass = types.SimpleNamespace(OPENING="opening")
     modules["homeassistant.config_entries"].ConfigEntry = object
+    modules["homeassistant.config_entries"].ConfigEntryState = types.SimpleNamespace(
+        SETUP_IN_PROGRESS="setup_in_progress", LOADED="loaded",
+        UNLOAD_IN_PROGRESS="unload_in_progress", NOT_LOADED="not_loaded",
+    )
     modules["homeassistant.core"].HomeAssistant = object
     modules["homeassistant.core"].callback = lambda func: func
     modules["homeassistant.const"].EntityCategory = types.SimpleNamespace(DIAGNOSTIC="diagnostic")
