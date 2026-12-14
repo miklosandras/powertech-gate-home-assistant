@@ -871,7 +871,7 @@ class PW200Client:
             # request metadata and must not be copied into public logs.
             try:
                 error = json.loads(payload)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 error = None
 
             code = error.get("code") if isinstance(error, dict) else None
@@ -897,18 +897,29 @@ class PW200Client:
 
         try:
             data = json.loads(payload)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             _LOGGER.warning(
                 "Invalid Powertech shadow JSON"
             )
             return
 
-        reported = (
-            data.get("state", {})
-            .get("reported", {})
-        )
+        if not isinstance(data, dict):
+            _LOGGER.warning("Invalid Powertech shadow structure")
+            return
 
+        # A response without reported state (for example a desired-only
+        # update) contains no new device observations.
+        if "state" not in data:
+            return
+        shadow_state = data["state"]
+        if not isinstance(shadow_state, dict):
+            _LOGGER.warning("Invalid Powertech shadow structure")
+            return
+        if "reported" not in shadow_state:
+            return
+        reported = shadow_state["reported"]
         if not isinstance(reported, dict):
+            _LOGGER.warning("Invalid Powertech shadow structure")
             return
 
         raw_status = reported.get("DEV STATUS")
