@@ -11,7 +11,9 @@ from unittest.mock import Mock
 
 import pytest
 
-from homeassistant.config_entries import ConfigEntryState, SOURCE_RECONFIGURE, SOURCE_USER
+from homeassistant.config_entries import (
+    ConfigEntryDisabler, ConfigEntryState, SOURCE_RECONFIGURE, SOURCE_USER,
+)
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import entity_registry as er
 
@@ -58,6 +60,8 @@ async def setup_old_entry(hass, monkeypatch, tmp_path):
         def tls_set(self, **kwargs):
             assert (kwargs["certfile"], kwargs["keyfile"], kwargs["ca_certs"]) == (cert, key, ca)
             assert read_pair((cert, key)) == (OLD_CERTIFICATE, OLD_KEY)
+            self.credentials = (cert, key)
+            self.ca_path = ca
 
     return await setup_test_gate(
         hass, monkeypatch, {
@@ -70,6 +74,7 @@ async def setup_old_entry(hass, monkeypatch, tmp_path):
 
 def install_account_fakes(
     monkeypatch, tmp_path, *, model="PS19001", pin=True, valid=True, existing=None, tls_error=False,
+    fail_new_reload=False, fail_old_reload=False,
 ):
     """Use real discovery and candidate shadow parsing without any external I/O."""
     # The official newer Core fixture may reuse its config directory. Give
@@ -110,6 +115,8 @@ def install_account_fakes(
     monkeypatch.setattr(api.PW200Client, "validate_files", validate_files)
     transports = existing if existing is not None else []
     first_candidate = len(transports)
+    old_pair = transports[0].credentials if existing else None
+    old_ca = transports[0].ca_path if existing else None
 
     reported = {"DEV INFO": f"P190,{model}", "UART VER": 1}
     if valid:
@@ -123,8 +130,20 @@ def install_account_fakes(
         def tls_set(self, **kwargs):
             self.credentials = (kwargs["certfile"], kwargs["keyfile"])
             self.ca_path = kwargs["ca_certs"]
-            assert self.credentials in pairs
-            assert read_pair(self.credentials) == (NEW_CERTIFICATE, NEW_KEY)
+            if self.credentials == old_pair:
+                assert self.ca_path == old_ca
+                assert read_pair(self.credentials) == (OLD_CERTIFICATE, OLD_KEY)
+            else:
+                assert self.credentials in pairs
+                assert read_pair(self.credentials) == (NEW_CERTIFICATE, NEW_KEY)
+
+        def connect(self, host, port, keepalive):
+            if not isinstance(self, CandidateMQTT) and (
+                (self.credentials == old_pair and fail_old_reload)
+                or (self.credentials in pairs and fail_new_reload)
+            ):
+                raise ssl.SSLError("Synthetic runtime reload failure")
+            return super().connect(host, port, keepalive)
 
     class CandidateMQTT(CredentialMQTT):
         """A validation session accepts only the read-only shadow GET."""
@@ -418,6 +437,144 @@ async def test_reconfigure_without_pin_reloads_after_valid_shadow(hass, monkeypa
     assert transports[2].credentials == pair
     assert await hass.async_add_executor_job(read_pair, old_pair) == (OLD_CERTIFICATE, OLD_KEY)
     assert await hass.async_add_executor_job(read_pair, pair) == (NEW_CERTIFICATE, NEW_KEY)
+
+
+@pytest.mark.parametrize("pin", [True, False])
+async def test_failed_reconfiguration_reload_restores_previous_entry(hass, monkeypatch, tmp_path, pin):
+    """Failed runtime activation must restore the old data, reload and clean the candidate."""
+    entry, _, transports = await setup_old_entry(hass, monkeypatch, tmp_path)
+    data, options = dict(entry.data), dict(entry.options)
+    old_pair = (data["cert_path"], data["key_path"])
+    _, _, provision, _, _ = install_account_fakes(
+        monkeypatch, tmp_path, existing=transports, pin=pin, fail_new_reload=True,
+    )
+    result = await start_reconfigure(hass, entry)
+    if pin:
+        assert result["step_id"] == "pin"
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"pin": SYNTHETIC_PIN},
+        )
+    assert result["type"] == FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_rolled_back"
+    await hass.async_block_till_done()
+    assert dict(entry.data) == data and dict(entry.options) == options
+    assert entry.state is ConfigEntryState.LOADED
+    assert len(transports) == 4 and transports[0].stopped
+    assert transports[3].credentials == old_pair and transports[3].ca_path == data["ca_path"]
+    assert transports[3].started and not transports[3].stopped
+    assert await hass.async_add_executor_job(read_pair, old_pair) == (OLD_CERTIFICATE, OLD_KEY)
+    assert await hass.async_add_executor_job(candidate_removed, provision.pairs[0])
+    assert all(not transport.rejected for transport in transports)
+
+
+async def test_failed_rollback_retains_both_pairs(hass, monkeypatch, tmp_path):
+    """Distinguish failed recovery from success, keeping files and previous data."""
+    entry, _, transports = await setup_old_entry(hass, monkeypatch, tmp_path)
+    data, options = dict(entry.data), dict(entry.options)
+    _, _, provision, _, _ = install_account_fakes(
+        monkeypatch, tmp_path, existing=transports, pin=False,
+        fail_new_reload=True, fail_old_reload=True,
+    )
+    result = await start_reconfigure(hass, entry)
+    assert result["type"] == FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_rollback_failed"
+    await hass.async_block_till_done()
+    assert dict(entry.data) == data and dict(entry.options) == options
+    assert entry.state is not ConfigEntryState.LOADED
+    assert len(transports) == 4 and transports[0].stopped
+    assert await hass.async_add_executor_job(
+        read_pair, (data["cert_path"], data["key_path"]),
+    ) == (OLD_CERTIFICATE, OLD_KEY)
+    assert await hass.async_add_executor_job(
+        read_pair, provision.pairs[0],
+    ) == (NEW_CERTIFICATE, NEW_KEY)
+    assert all(not transport.rejected for transport in transports)
+
+
+async def test_reconfiguration_conflict_preserves_newer_data(hass, monkeypatch, tmp_path):
+    """A stale PIN flow must not overwrite changes made during the PIN prompt."""
+    entry, _, transports = await setup_old_entry(hass, monkeypatch, tmp_path)
+    _, _, provision, _, _ = install_account_fakes(monkeypatch, tmp_path, existing=transports)
+    result = await start_reconfigure(hass, entry)
+    assert result["step_id"] == "pin"
+    updated = {**entry.data, "device_label": "Updated synthetic label"}
+    hass.config_entries.async_update_entry(entry, data=updated)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"pin": SYNTHETIC_PIN},
+    )
+    assert result["type"] == FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_conflict"
+    await hass.async_block_till_done()
+    assert dict(entry.data) == updated
+    assert len(transports) == 2 and not transports[0].stopped
+    assert await hass.async_add_executor_job(candidate_removed, provision.pairs[0])
+
+
+async def test_cancelled_reconfiguration_request_finishes_rollback(hass, monkeypatch, tmp_path):
+    """Cancellation of the PIN request must not abandon activation or recovery."""
+    entry, _, transports = await setup_old_entry(hass, monkeypatch, tmp_path)
+    data, options = dict(entry.data), dict(entry.options)
+    _, _, provision, _, _ = install_account_fakes(
+        monkeypatch, tmp_path, existing=transports, fail_new_reload=True,
+    )
+    result = await start_reconfigure(hass, entry)
+    assert result["step_id"] == "pin"
+    pair, = provision.pairs
+    ready, proceed = asyncio.Event(), asyncio.Event()
+    manager = hass.config_entries
+    original_reload = manager.async_reload
+
+    async def paused_reload(entry_id):
+        ready.set()
+        await proceed.wait()
+        return await original_reload(entry_id)
+
+    monkeypatch.setattr(manager, "async_reload", paused_reload)
+    task = asyncio.create_task(manager.flow.async_configure(
+        result["flow_id"], {"pin": SYNTHETIC_PIN},
+    ))
+    try:
+        await asyncio.wait_for(ready.wait(), timeout=10)
+        assert (entry.data["cert_path"], entry.data["key_path"]) == pair
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await hass.async_add_executor_job(pair_exists, pair)
+    finally:
+        proceed.set()
+    await hass.async_block_till_done()
+    assert dict(entry.data) == data and dict(entry.options) == options
+    assert entry.state is ConfigEntryState.LOADED
+    assert len(transports) == 4 and transports[3].started
+    assert await hass.async_add_executor_job(candidate_removed, pair)
+    assert all(not transport.rejected for transport in transports)
+    if any(flow["flow_id"] == result["flow_id"] for flow in manager.flow.async_progress()):
+        manager.flow.async_abort(result["flow_id"])
+
+
+async def test_reconfiguration_preserves_disabled_entry(hass, monkeypatch, tmp_path):
+    """Validated data can be saved without activating an explicitly disabled entry."""
+    entry, _, transports = await setup_old_entry(hass, monkeypatch, tmp_path)
+    await hass.config_entries.async_set_disabled_by(entry.entry_id, ConfigEntryDisabler.USER)
+    assert entry.state is ConfigEntryState.NOT_LOADED
+    data, options = dict(entry.data), dict(entry.options)
+    _, _, provision, _, _ = install_account_fakes(
+        monkeypatch, tmp_path, existing=transports, pin=False,
+    )
+    result = await start_reconfigure(hass, entry)
+    assert result["type"] == FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_successful"
+    await hass.async_block_till_done()
+    assert entry.disabled_by is ConfigEntryDisabler.USER
+    assert entry.state is ConfigEntryState.NOT_LOADED
+    assert dict(entry.options) == options
+    assert (entry.data["cert_path"], entry.data["key_path"]) == provision.pairs[0]
+    assert await hass.async_add_executor_job(
+        read_pair, (data["cert_path"], data["key_path"]),
+    ) == (OLD_CERTIFICATE, OLD_KEY)
+    assert await hass.async_add_executor_job(pair_exists, provision.pairs[0])
+    assert len(transports) == 2 and transports[0].stopped
+    assert_candidate_stopped(transports[1])
 
 
 @pytest.mark.parametrize("remove_flow", [False, True])

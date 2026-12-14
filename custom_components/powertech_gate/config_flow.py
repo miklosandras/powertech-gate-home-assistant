@@ -89,6 +89,7 @@ class PowertechPW200ConfigFlow(
         self._pending_data: dict[str, Any] | None = None
         self._pending_expected_pin: str | None = None
         self._pending_reconfigure_entry_id: str | None = None
+        self._pending_reconfigure_original_data: dict[str, Any] | None = None
         self._pending_credentials: tuple[str, str] | None = None
         self._credential_task: asyncio.Task | None = None
         self._flow_removed = False
@@ -140,6 +141,7 @@ class PowertechPW200ConfigFlow(
         self._pending_expected_pin = None
         self._pending_title = None
         self._pending_reconfigure_entry_id = None
+        self._pending_reconfigure_original_data = None
 
     async def _async_prepare_credentials(
         self, access_token: str, device: PowertechDevice, ca_path: str | None,
@@ -197,6 +199,73 @@ class PowertechPW200ConfigFlow(
         """Transfer ownership to the entry after successful validation/PIN."""
         self._pending_credentials = None
         return result
+
+    async def _async_apply_reconfiguration(
+        self, entry: config_entries.ConfigEntry, original_data: dict[str, Any],
+        data: dict[str, Any], candidate: tuple[str, str],
+    ) -> str:
+        """Activate a validated pair, restoring the previous data on reload failure."""
+        manager = self.hass.config_entries
+
+        def has_data(expected: dict[str, Any]) -> bool:
+            return manager.async_get_entry(entry.entry_id) is entry and dict(entry.data) == expected
+
+        async def reload_entry() -> bool:
+            try:
+                reloaded = await manager.async_reload(entry.entry_id)
+            except Exception:
+                _LOGGER.warning("Powertech entry reload failed during credential reconfiguration")
+                return False
+            expected_state = (
+                config_entries.ConfigEntryState.NOT_LOADED if entry.disabled_by
+                else config_entries.ConfigEntryState.LOADED
+            )
+            return reloaded and entry.state is expected_state
+
+        if not has_data(original_data):
+            await self._async_discard_candidate(*candidate)
+            return "reconfigure_conflict"
+
+        try:
+            manager.async_update_entry(entry, data=data)
+            reloaded = await reload_entry()
+            if not has_data(data):
+                return "reconfigure_conflict"
+            if reloaded:
+                return "reconfigure_successful"
+
+            manager.async_update_entry(entry, data=original_data)
+            restored = await reload_entry()
+            if not has_data(original_data):
+                return "reconfigure_conflict"
+            if restored:
+                await self._async_discard_candidate(*candidate)
+                return "reconfigure_rolled_back"
+
+            # A runtime may still reference either pair. Retain both on uncertainty.
+            _LOGGER.warning("Powertech entry reload failed after restoring previous credentials")
+            return "reconfigure_rollback_failed"
+        except asyncio.CancelledError:
+            # On shutdown retain both pairs; restore the saved data if still ours.
+            if has_data(data):
+                manager.async_update_entry(entry, data=original_data)
+            raise
+
+    async def _async_finish_reconfiguration(
+        self, entry: config_entries.ConfigEntry, original_data: dict[str, Any] | None,
+        data: dict[str, Any],
+    ) -> FlowResult:
+        """Transfer cleanup ownership to a task before committing the new data."""
+        if original_data is None or self._pending_credentials is None:
+            return self.async_abort(reason="account_session_lost")
+        candidate = self._pending_credentials
+        self._pending_credentials = None
+        # A cancelled UI request must not interrupt activation or rollback.
+        task = self.hass.async_create_task(
+            self._async_apply_reconfiguration(entry, original_data, data, candidate)
+        )
+        reason = await asyncio.shield(task)
+        return self.async_abort(reason=reason)
 
     async def async_step_user(
         self,
@@ -516,13 +585,11 @@ class PowertechPW200ConfigFlow(
                         self._pending_reconfigure_entry_id
                     )
                     self._pending_reconfigure_entry_id = None
+                    original_data = self._pending_reconfigure_original_data
+                    self._pending_reconfigure_original_data = None
                     if entry is None:
                         return self.async_abort(reason="account_session_lost")
-                    return self._retain_candidate(
-                        self.async_update_reload_and_abort(
-                            entry, data=data, reason="reconfigure_successful"
-                        )
-                    )
+                    return await self._async_finish_reconfiguration(entry, original_data, data)
 
                 title = self._pending_title or "Powertech Gate"
                 self._pending_title = None
@@ -552,6 +619,7 @@ class PowertechPW200ConfigFlow(
         errors: dict[str, str] = {}
 
         if user_input is not None:
+            original_data = dict(entry.data)
             try:
                 access_token = await self.hass.async_add_executor_job(
                     login,
@@ -574,7 +642,7 @@ class PowertechPW200ConfigFlow(
                     (
                         device
                         for device in devices
-                        if device.uuid == entry.data.get(CONF_THING_ID)
+                        if device.uuid == original_data.get(CONF_THING_ID)
                     ),
                     None,
                 )
@@ -585,7 +653,7 @@ class PowertechPW200ConfigFlow(
                     try:
                         endpoint, cert_path, key_path, protocol_validated, capabilities, expected_pin = (
                             await self._async_prepare_candidate(
-                                access_token, selected, entry.data.get(CONF_CA_PATH) or None
+                                access_token, selected, original_data.get(CONF_CA_PATH) or None
                             )
                         )
                     except CertificateProvisionError:
@@ -610,7 +678,7 @@ class PowertechPW200ConfigFlow(
                         )
 
                     new_data = {
-                        **entry.data,
+                        **original_data,
                         CONF_ENDPOINT: endpoint,
                         CONF_CERT_PATH: cert_path,
                         CONF_KEY_PATH: key_path,
@@ -623,16 +691,15 @@ class PowertechPW200ConfigFlow(
                     }
 
                     if expected_pin is None:
-                        return self._retain_candidate(
-                            self.async_update_reload_and_abort(
-                                entry, data=new_data, reason="reconfigure_successful"
-                            )
+                        return await self._async_finish_reconfiguration(
+                            entry, original_data, new_data
                         )
 
                     self._pending_title = entry.title
                     self._pending_data = new_data
                     self._pending_expected_pin = expected_pin
                     self._pending_reconfigure_entry_id = entry.entry_id
+                    self._pending_reconfigure_original_data = original_data
                     return await self.async_step_pin()
 
 
