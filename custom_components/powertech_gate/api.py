@@ -87,6 +87,8 @@ class PW200Client:
         self.status_poller = StatusPoller(self)
         self.status_feedback_enabled = False
         self._system_status_generation = 0
+        self._live_position_generation = 0
+        self._status_read_position_generation = 0
         self._listeners: set[Callable[[], None]] = set()
         self._connected = threading.Event()
         self._last_disconnect_reason: str | None = None
@@ -433,7 +435,7 @@ class PW200Client:
 
     @property
     def system_status_generation(self) -> int:
-        """Count valid fresh legacy status replies without exposing payloads."""
+        """Count valid non-retained status replies, not physical confirmations."""
         with self._shadow_lock:
             return self._system_status_generation
 
@@ -461,7 +463,9 @@ class PW200Client:
         return None
 
     def _invalidate_live_feedback(self) -> None:
-        """Discard physical observations when their validated scope is lost."""
+        """Discard physical observations and require a new local status read."""
+        with self._shadow_lock:
+            self._live_position_generation += 1
         self.state = replace(
             self.state, gate_state=STATE_UNKNOWN, position=None,
             position_received=False, status_received=False, status_text=None,
@@ -506,10 +510,15 @@ class PW200Client:
         with self._shadow_lock:
             if self._shadow_subscription_status.get("command_ack") is not True:
                 return False
+            position_generation = self._live_position_generation
         info = self._mqtt.publish(
             self._topic_cmd_rx, payload=f"c=READ STATUS;src={self.source_id}", qos=0,
         )
-        return info.rc == mqtt.MQTT_ERR_SUCCESS
+        if info.rc != mqtt.MQTT_ERR_SUCCESS:
+            return False
+        with self._shadow_lock:
+            self._status_read_position_generation = position_generation
+        return True
 
     def open_gate(self) -> None:
         self._publish_command("FULL OPEN")
@@ -719,7 +728,7 @@ class PW200Client:
         # Feedback from the previous connection cannot confirm physical
         # closure or an access mode after reconnecting.
         self.state = replace(self.state, online=False)
-        if self.state.feedback_updated_at is not None:
+        if self.uses_access_mode_feedback or self.state.feedback_updated_at is not None:
             self._invalidate_live_feedback()
         self._notify()
 
@@ -747,10 +756,26 @@ class PW200Client:
             parsed = parse_status_reply(payload)
             if (parsed.get("ack") == "ACK STATUS" and 0 <= parsed["status_position"] <= 100
                     and not getattr(msg, "retain", False)):
-                with self._shadow_lock:
-                    self._system_status_generation += 1
                 if self.uses_access_mode_feedback:
-                    self._apply_live_status(parsed)
+                    if self.is_connected:
+                        duplicate = getattr(msg, "dup", False)
+                        with self._shadow_lock:
+                            if not duplicate:
+                                self._system_status_generation += 1
+                            read_after_position = (
+                                self._status_read_position_generation == self._live_position_generation
+                            )
+                        if not duplicate and read_after_position:
+                            self._apply_live_status(parsed)
+                        elif (self.physical_gate_closed is True
+                              and not (parsed["status"].rsplit(" ", 1)[-1] == "CLOSED"
+                                       and parsed["status_position"] <= 5)):
+                            # An uncorrelated adverse observation may revoke
+                            # closure, but cannot establish a new direction.
+                            self._invalidate_live_feedback()
+                else:
+                    with self._shadow_lock:
+                        self._system_status_generation += 1
 
             self.state = replace(
                 self.state,
@@ -796,6 +821,18 @@ class PW200Client:
             position = max(0, min(100, position))
 
             access_mode_feedback = self.uses_access_mode_feedback
+            if access_mode_feedback:
+                if not self.is_connected:
+                    return
+                if getattr(msg, "dup", False):
+                    if position > 0 and self.physical_gate_closed is True:
+                        self._invalidate_live_feedback()
+                        self._notify()
+                    return
+                # Independent observations invalidate the previous local read
+                # boundary; a later successful read is required for status.
+                with self._shadow_lock:
+                    self._live_position_generation += 1
             if access_mode_feedback and position == 0 and self.physical_gate_closed is True:
                 # The zero corroborates a fresh CLOSED reply, but does not
                 # renew its timestamp or independently establish closure.
@@ -879,6 +916,7 @@ class PW200Client:
         if decoded_pin is not None:
             self._decoded_pin = decoded_pin
 
+        previous_access_mode_feedback = self.uses_access_mode_feedback
         gate_state = self.state.gate_state
         position = self.state.position
 
@@ -932,7 +970,8 @@ class PW200Client:
 
         # A model or UART metadata change can leave the validated feedback
         # scope without an MQTT disconnect. Never revive its cached evidence.
-        if self.state.feedback_updated_at is not None and not self.uses_access_mode_feedback:
+        if ((previous_access_mode_feedback or self.state.feedback_updated_at is not None)
+                and not self.uses_access_mode_feedback):
             self._invalidate_live_feedback()
         self._notify()
 

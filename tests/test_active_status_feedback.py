@@ -125,9 +125,13 @@ class ActiveFeedbackTests(unittest.TestCase):
         receive(self.client, self.client._topic_position, "0")
         self.assertIsNone(self.full.is_closed)
         self.assertIsNone(self.ped.is_closed)
+        self.client._shadow_subscription_status["command_ack"] = True
+        self.assertTrue(self.client.request_fresh_system_status())
         self.status("PED CLOSED", 0)
         self.assertTrue(self.full.is_closed)
         self.assertTrue(self.ped.is_closed)
+        self.assertEqual(self.client._mqtt.published, [
+            (self.client._topic_cmd_rx, "c=READ STATUS;src=test-source", 0)])
 
     def test_other_models_and_uart_versions_do_not_apply_legacy_state(self):
         for model, uart in (("PS20088D", 1), ("PS19001", 2)):
@@ -307,6 +311,7 @@ class PollerTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(any(not t.cancelled for t in self.clock.timers))
             await self.clock.sleep(65)
             self.client._connected.set()
+            self.assertTrue(self.client.request_fresh_system_status())
             receive(self.client, self.client._topic_cmd_tx, "ACK STATUS:PED CLOSED,0")
             await self.clock.sleep(61)
             raise asyncio.CancelledError
@@ -321,7 +326,8 @@ class PollerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(writes), 4)
         self.assertAlmostEqual(writes[-1][0], 135.1)
         self.assertFalse(writes[-1][1])
-        self.assertEqual(self.client._mqtt.published, [])
+        self.assertEqual(self.client._mqtt.published, [
+            (self.client._topic_cmd_rx, "c=READ STATUS;src=test-source", 0)])
 
     async def test_unconfirmed_zero_does_not_end_bounded_fast_window(self):
         with patch.object(api, "time", types.SimpleNamespace(monotonic=self.clock)):
@@ -334,10 +340,12 @@ class PollerTests(unittest.IsolatedAsyncioTestCase):
             self.clock.now = 91
             receive(self.client, self.client._topic_position, "0")
             self.assertEqual(self.poller.interval(), 10)
+            self.assertTrue(self.client.request_fresh_system_status())
             receive(self.client, self.client._topic_cmd_tx, "ACK STATUS:PED CLOSED,0")
             self.assertEqual(self.poller.interval(), 10)
             self.assertIsNone(self.poller.active_since)
-        self.assertEqual(self.client._mqtt.published, [])
+        self.assertEqual(self.client._mqtt.published, [
+            (self.client._topic_cmd_rx, "c=READ STATUS;src=test-source", 0)])
 
     async def test_fast_window_is_bounded_and_resets_after_closed(self):
         self.client.state = replace(self.client.state, status_received=True,
