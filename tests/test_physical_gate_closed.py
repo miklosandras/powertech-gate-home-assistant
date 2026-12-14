@@ -447,6 +447,127 @@ class PhysicalGateClosedTests(unittest.TestCase):
                 self.assertFalse(self.entity.is_on)
                 self.assertEqual(len(self.client._mqtt.published), 1)
 
+    def shadow(self, reported):
+        receive(self.client, self.client._topic_shadow_ok,
+                json.dumps({"state": {"reported": reported}}))
+
+    def assert_invalid_metadata_unavailable(self):
+        full = cover.PowertechPW200Cover(self.client)
+        ped = cover.PowertechPW200PedestrianCover(self.client)
+        position = sensor.PowertechPositionSensor(self.client)
+        self.assertFalse(self.client.uses_access_mode_feedback)
+        self.assertIsNone(self.client.physical_gate_closed)
+        for entity in (full, ped, position, self.entity):
+            self.assertFalse(entity.available)
+        self.assertIsNone(full.is_closed)
+        self.assertIsNone(ped.is_closed)
+        self.assertIsNone(position.native_value)
+        self.assertIsNone(self.entity.is_on)
+        self.assertIsNone(self.client.state.feedback_updated_at)
+        self.client._shadow_subscription_status["command_ack"] = True
+        self.assertFalse(self.client.request_fresh_system_status())
+
+    def test_explicit_invalid_uart_cannot_qualify_as_valid_feedback(self):
+        for value in (True, False, 1.0, "1", -1, 256, None, [], {"private": "PRIVATE_UART"}):
+            with self.subTest(value=value):
+                self.setUp()
+                self.shadow({"DEV INFO": "P190,PS19001,V02"})
+                self.status("PED CLOSED", 0)
+                self.assertFalse(self.entity.is_on)
+                with self.assertLogs(api.__name__, level="DEBUG") as captured:
+                    self.shadow({"UART VER": value, "DEV STATUS": "00,00,00,00"})
+                self.assert_invalid_metadata_unavailable()
+                self.assertIsNone(self.client.state.uart_version)
+                self.assertFalse(self.client._shadow_capabilities()["uart_version"])
+                self.assertTrue(any(record.levelname == "WARNING" for record in captured.records))
+                self.assertNotIn("PRIVATE_", " ".join(captured.output))
+                self.status("PED CLOSED", 0)
+                receive(self.client, self.client._topic_cmd_tx, "ACK FULL CLOSE")
+                receive(self.client, self.client._topic_position, "0")
+                self.shadow({"DEV STATUS": "00,00,00,00"})
+                self.assert_invalid_metadata_unavailable()
+                self.assertEqual(self.client._mqtt.published, [])
+                self.shadow({"UART VER": 1})
+                self.assertTrue(self.client.uses_access_mode_feedback)
+                self.assertIsNone(self.entity.is_on)
+                self.status("PED CLOSED", 0)
+                self.assertIsNone(self.entity.is_on)
+                self.request_status()
+                self.status("PED CLOSED", 0)
+                self.assertFalse(self.entity.is_on)
+                self.assertEqual(len(self.client._mqtt.published), 1)
+
+    def test_invalid_device_info_never_falls_back_to_configured_model(self):
+        for value in ([], {}, True, 123, None, "", " , , ", ["PRIVATE_MODEL"]):
+            with self.subTest(value=value):
+                self.setUp()
+                self.shadow({"DEV INFO": "P190,PS19001,V02"})
+                self.status("PED CLOSED", 0)
+                self.assertFalse(self.entity.is_on)
+                with self.assertLogs(api.__name__, level="DEBUG") as captured:
+                    self.shadow({"DEV INFO": value})
+                self.assert_invalid_metadata_unavailable()
+                self.assertIsNone(self.client.state.device_info)
+                self.assertNotEqual(self.client.display_model, "PS19001")
+                self.assertFalse(self.client.uses_position_feedback)
+                self.assertFalse(self.client._shadow_capabilities()["dev_info"])
+                self.assertTrue(any(record.levelname == "WARNING" for record in captured.records))
+                self.assertNotIn("PRIVATE_", " ".join(captured.output))
+                receive(self.client, self.client._topic_cmd_tx, "ACK PED CLOSE")
+                receive(self.client, self.client._topic_position, "0")
+                self.shadow({"DEV STATUS": "00,00,00,00"})
+                self.assert_invalid_metadata_unavailable()
+                self.shadow({"DEV INFO": "P190,PS19001,V02"})
+                self.assertTrue(self.client.uses_access_mode_feedback)
+                self.status("PED CLOSED", 0)
+                self.assertIsNone(self.entity.is_on)
+                self.request_status()
+                self.status("PED CLOSED", 0)
+                self.assertFalse(self.entity.is_on)
+
+    def test_metadata_invalidation_during_read_needs_another_read(self):
+        self.shadow({"DEV INFO": "P190,PS19001,V02", "UART VER": 1})
+        self.status("PED CLOSED", 0)
+        self.assertFalse(self.entity.is_on)
+        publish = self.client._mqtt.publish
+
+        def publish_with_bad_metadata(*args, **kwargs):
+            self.shadow({"UART VER": True})
+            self.shadow({"UART VER": 1})
+            return publish(*args, **kwargs)
+
+        with patch.object(self.client._mqtt, "publish", side_effect=publish_with_bad_metadata):
+            with self.assertLogs(api.__name__, level="WARNING"):
+                self.request_status()
+        self.status("PED CLOSED", 0)
+        self.assertIsNone(self.entity.is_on)
+        self.request_status()
+        self.status("PED CLOSED", 0)
+        self.assertFalse(self.entity.is_on)
+        self.assertEqual(len(self.client._mqtt.published), 2)
+
+    def test_metadata_fields_recover_independently_and_need_new_validation(self):
+        self.shadow({"DEV INFO": "P190,PS19001,V02",
+                     "UART VER": 1, "DEV STATUS": "00,00,00,80"})
+        self.assertTrue(self.client.wait_for_shadow_capabilities(0.01)[0])
+        with self.assertLogs(api.__name__, level="DEBUG"):
+            self.shadow({"DEV INFO": None, "UART VER": True})
+        self.assert_invalid_metadata_unavailable()
+        self.shadow({"DEV INFO": "P190,PS19001,V02"})
+        self.assert_invalid_metadata_unavailable()
+        self.shadow({"UART VER": 1})
+        self.assertTrue(self.client.uses_access_mode_feedback)
+        self.assertIsNone(self.client.state.raw_status)
+        with patch.object(api.time, "monotonic", side_effect=[100.0, 101.0, 102.0, 131.0]):
+            with patch.object(api.time, "sleep"), self.assertLogs(api.__name__, level="WARNING"):
+                valid, capabilities = self.client.wait_for_shadow_capabilities(0.01)
+        self.assertFalse(valid)
+        self.assertFalse(capabilities["dev_status"])
+        self.assertEqual(self.client._mqtt.published, [])
+        self.shadow({"DEV STATUS": "00,00,00,80"})
+        self.assertTrue(self.client.wait_for_shadow_capabilities(0.01)[0])
+        self.assertIsNone(self.entity.is_on)
+
     def test_discovery_waits_for_validated_metadata_and_adds_only_once(self):
         listeners, removals, entities = [], [], []
         self.client.add_listener = lambda listener: (listeners.append(listener) or (lambda: listeners.remove(listener)))

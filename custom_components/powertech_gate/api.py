@@ -39,6 +39,16 @@ def _mqtt_reason_code(reason: object) -> str:
     return str(value) if type(value) is int and 0 <= value <= 255 else "unknown"
 
 
+def _valid_device_info(value: object) -> bool:
+    """Accept nonempty reported device information without assuming a model."""
+    return isinstance(value, str) and any(part.strip() for part in value.split(","))
+
+
+def _valid_uart_version(value: object) -> bool:
+    """UART versions are byte-sized integers, never booleans or floats."""
+    return type(value) is int and 0 <= value <= 255
+
+
 @dataclass(slots=True)
 class PW200State:
     """Current PW200 state."""
@@ -61,6 +71,17 @@ class PW200State:
     status_text: str | None = None
     opening_mode: str = "unknown"
     feedback_updated_at: float | None = None
+    # Missing metadata at startup is distinct from explicitly invalid reports.
+    device_info_invalid: bool = False
+    uart_version_invalid: bool = False
+
+    @property
+    def feedback_metadata_invalid(self) -> bool:
+        return (
+            self.device_info_invalid or self.uart_version_invalid
+            or (self.device_info is not None and not _valid_device_info(self.device_info))
+            or (self.uart_version is not None and not _valid_uart_version(self.uart_version))
+        )
 
 
 class PW200Client:
@@ -199,7 +220,10 @@ class PW200Client:
     @property
     def display_model(self) -> str:
         """Best available model/product identifier."""
-        info = self.state.device_info
+        state = self.state
+        info = state.device_info
+        if state.device_info_invalid or (info is not None and not _valid_device_info(info)):
+            return "unknown"
         if info:
             parts = [part.strip() for part in info.split(",")]
             if len(parts) >= 2 and parts[1]:
@@ -327,7 +351,7 @@ class PW200Client:
         while time.monotonic() < deadline:
             now = time.monotonic()
             state = self.state
-            if state.device_info and state.raw_status:
+            if not state.feedback_metadata_invalid and state.device_info and state.raw_status:
                 return True, self._shadow_capabilities()
 
             if not self.is_connected:
@@ -432,10 +456,10 @@ class PW200Client:
     def _shadow_capabilities(self) -> dict[str, bool]:
         """Return only boolean capability indicators for diagnostics."""
         return {
-            "dev_info": bool(self.state.device_info),
+            "dev_info": not self.state.device_info_invalid and _valid_device_info(self.state.device_info),
             "dev_status": bool(self.state.raw_status),
             "wbt_version": bool(self.state.wbt_version),
-            "uart_version": self.state.uart_version is not None,
+            "uart_version": not self.state.uart_version_invalid and _valid_uart_version(self.state.uart_version),
             "pin_verification": self._decoded_pin is not None,
         }
 
@@ -447,8 +471,10 @@ class PW200Client:
 
     @property
     def uses_access_mode_feedback(self) -> bool:
-        return (self.status_feedback_enabled and self.uses_position_feedback
-                and self.state.uart_version == 1)
+        state = self.state
+        return (self.status_feedback_enabled and not state.feedback_metadata_invalid
+                and self.uses_position_feedback and type(state.uart_version) is int
+                and state.uart_version == 1)
 
     @property
     def live_feedback_available(self) -> bool:
@@ -468,16 +494,16 @@ class PW200Client:
             return False
         return None
 
-    def _invalidate_live_feedback(self) -> None:
+    def _invalidate_live_feedback(self, state: PW200State | None = None) -> None:
         """Discard physical observations and require a new local status read."""
         with self._shadow_lock:
             self._live_position_generation += 1
-        self.state = replace(
-            self.state, gate_state=STATE_UNKNOWN, position=None,
-            position_received=False, status_received=False, status_text=None,
-            opening_mode="unknown", feedback_updated_at=None,
-            pedestrian_open_pending=False,
-        )
+            self.state = replace(
+                self.state if state is None else state, gate_state=STATE_UNKNOWN, position=None,
+                position_received=False, status_received=False, status_text=None,
+                opening_mode="unknown", feedback_updated_at=None,
+                pedestrian_open_pending=False,
+            )
 
     def _apply_live_status(self, parsed: dict) -> None:
         """Apply verified legacy feedback without treating PED as a mode."""
@@ -511,9 +537,9 @@ class PW200Client:
 
     def request_fresh_system_status(self) -> bool:
         """Publish only the verified PS19001 UART1 read-only command."""
-        if not self.uses_access_mode_feedback or not self.is_connected:
-            return False
         with self._shadow_lock:
+            if not self.uses_access_mode_feedback or not self.is_connected:
+                return False
             if self._shadow_subscription_status.get("command_ack") is not True:
                 return False
             position_generation = self._live_position_generation
@@ -753,6 +779,9 @@ class PW200Client:
                 command_ack_count,
             )
 
+            if self.state.feedback_metadata_invalid:
+                return
+
             parsed = parse_status_reply(payload)
             if (parsed.get("ack") == "ACK STATUS" and 0 <= parsed["status_position"] <= 100
                     and not getattr(msg, "retain", False)):
@@ -799,6 +828,9 @@ class PW200Client:
                 "topic_kind=position count=%d",
                 position_count,
             )
+
+            if self.state.feedback_metadata_invalid:
+                return
 
             try:
                 value = payload.strip()
@@ -922,6 +954,27 @@ class PW200Client:
             _LOGGER.warning("Invalid Powertech shadow structure")
             return
 
+        state = self.state
+        device_info, device_info_invalid = state.device_info, state.device_info_invalid
+        uart_version, uart_version_invalid = state.uart_version, state.uart_version_invalid
+        if "DEV INFO" in reported:
+            value = reported["DEV INFO"]
+            device_info_invalid = not _valid_device_info(value)
+            device_info = None if device_info_invalid else value
+            if device_info_invalid:
+                _LOGGER.warning("Invalid Powertech shadow device information")
+        if "UART VER" in reported:
+            value = reported["UART VER"]
+            uart_version_invalid = not _valid_uart_version(value)
+            uart_version = None if uart_version_invalid else value
+            if uart_version_invalid:
+                _LOGGER.warning("Invalid Powertech shadow UART version")
+        metadata = replace(
+            state, device_info=device_info, device_info_invalid=device_info_invalid,
+            uart_version=uart_version, uart_version_invalid=uart_version_invalid,
+        )
+        metadata_invalid = metadata.feedback_metadata_invalid
+
         raw_status = reported.get("DEV STATUS")
         decoded_pin = self.decode_wbt_pin(reported.get("WBT PIN"))
         if decoded_pin is not None:
@@ -931,7 +984,7 @@ class PW200Client:
         gate_state = self.state.gate_state
         position = self.state.position
 
-        if isinstance(raw_status, str):
+        if not metadata_invalid and isinstance(raw_status, str):
             if not (self.uses_access_mode_feedback and self.state.position_received):
                 gate_state = self.decode_gate_state(raw_status)
 
@@ -943,8 +996,8 @@ class PW200Client:
             elif gate_state == STATE_OPEN and not preserve_position:
                 position = 100
 
-        self.state = replace(
-            self.state,
+        updated = replace(
+            metadata,
             gate_state=gate_state,
             position=position,
             online=reported.get(
@@ -963,22 +1016,21 @@ class PW200Client:
                 "WBT VER",
                 self.state.wbt_version,
             ),
-            uart_version=reported.get(
-                "UART VER",
-                self.state.uart_version,
-            ),
-            device_info=reported.get(
-                "DEV INFO",
-                self.state.device_info,
-            ),
             raw_status=(
-                raw_status
-                if isinstance(raw_status, str)
-                else self.state.raw_status
+                None if metadata_invalid else
+                raw_status if isinstance(raw_status, str) else state.raw_status
             ),
-            last_ack=self.state.last_ack,
+            last_ack=None if metadata_invalid else state.last_ack,
         )
 
+        if metadata_invalid:
+            # Invalid metadata is not a legacy model fallback. Clear evidence
+            # atomically and require corrected metadata and a new observation.
+            self._invalidate_live_feedback(updated)
+            self._notify()
+            return
+
+        self.state = updated
         # A model or UART metadata change can leave the validated feedback
         # scope without an MQTT disconnect. Never revive its cached evidence.
         if ((previous_access_mode_feedback or self.state.feedback_updated_at is not None)

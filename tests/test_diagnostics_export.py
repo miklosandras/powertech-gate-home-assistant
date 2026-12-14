@@ -257,6 +257,26 @@ class DiagnosticsExportTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(self.client.state, fresh)
             self.assertEqual(self.client._mqtt.published, [])
 
+    async def test_invalid_metadata_is_unavailable_not_legacy_feedback(self):
+        self.status()
+        self.assertEqual((await self.export())["device"]["feedback_state"], "fresh")
+        with self.assertLogs(api.__name__, level="WARNING") as captured:
+            receive(self.client, self.client._topic_shadow_ok, json.dumps({
+                "state": {"reported": {"DEV INFO": ["PRIVATE_MODEL"], "UART VER": True}}
+            }))
+        self.assertNotIn("PRIVATE_", " ".join(captured.output))
+        result = await self.export()
+        device = result["device"]
+        self.assertNotIn("PRIVATE_", json.dumps(result))
+        self.assertTrue(device["feedback_metadata_invalid"])
+        self.assertEqual(device["feedback_state"], "unavailable")
+        self.assertFalse(device["live_feedback_available"])
+        self.assertIsNone(device["model"])
+        self.assertIsNone(device["uart_version"])
+        self.assertIsNone(device["position"])
+        self.assertIsNone(device["status_text"])
+        self.assertEqual(device["opening_mode"], "unknown")
+
     async def test_unsupported_model_or_uart_preserves_existing_position(self):
         for model, uart in (("PS20088D", 1), ("PS19001", 2)):
             with self.subTest(model=model, uart=uart):

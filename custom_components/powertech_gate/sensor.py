@@ -155,13 +155,13 @@ class PowertechPositionSensor(_PW200DiagnosticSensor):
 
     @property
     def native_value(self) -> int | None:
-        return self._client.state.position if self._client.state.position_received else None
+        state = self._client.state
+        return state.position if state.position_received and not state.feedback_metadata_invalid else None
 
     @property
     def available(self) -> bool:
-        return super().available and (
-            not self._client.uses_access_mode_feedback or self._client.live_feedback_available
-        )
+        return (super().available and not self._client.state.feedback_metadata_invalid
+                and (not self._client.uses_access_mode_feedback or self._client.live_feedback_available))
 
     @property
     def extra_state_attributes(self):
