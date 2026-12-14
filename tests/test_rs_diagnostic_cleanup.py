@@ -25,7 +25,8 @@ class RSDiagnosticCleanupTests(unittest.TestCase):
     def test_ack_processing_retained(self):
         handler = ast.get_source_segment(self.source, self.methods["_on_message"])
         self.assertIn("self._topic_cmd_tx", handler)
-        self.assertIn("last_ack=payload", handler)
+        self.assertNotIn("last_ack=payload", handler)
+        self.assertIn("last_ack=accepted_ack", handler)
         self.assertIn("self._notify()", handler)
 
     def test_gate_commands_unchanged(self):

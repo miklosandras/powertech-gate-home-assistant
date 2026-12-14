@@ -15,7 +15,7 @@ import uuid
 
 import paho.mqtt.client as mqtt
 
-from .legacy_status import parse_status_reply
+from .legacy_status import parse_command_ack, parse_status_reply
 from .status_feedback import FEEDBACK_MAX_AGE, StatusPoller
 
 from .const import (
@@ -118,6 +118,9 @@ class PW200State:
     device_info: str | None = None
     raw_status: str | None = None
     last_ack: str | None = None
+    # An invalid or replayed ACK must not expose a cached legacy shadow as
+    # new pedestrian closure evidence.
+    legacy_ack_uncertain: bool = False
     # PS19001 shadow status does not reliably represent movement. Keep the
     # event-based position separate from shadow-derived endpoint estimates.
     position_received: bool = False
@@ -847,11 +850,13 @@ class PW200Client:
                 return
 
             parsed = parse_status_reply(payload)
+            command_ack = parse_command_ack(payload)
+            retained = getattr(msg, "retain", False)
+            duplicate = getattr(msg, "dup", False)
             if (parsed.get("ack") == "ACK STATUS" and 0 <= parsed["status_position"] <= 100
-                    and not getattr(msg, "retain", False)):
+                    and not retained):
                 if self.uses_access_mode_feedback:
                     if self.is_connected:
-                        duplicate = getattr(msg, "dup", False)
                         with self._shadow_lock:
                             if not duplicate:
                                 self._system_status_generation += 1
@@ -870,13 +875,26 @@ class PW200Client:
                     with self._shadow_lock:
                         self._system_status_generation += 1
 
+            # Store only a canonical, fresh acknowledgement. Status replies
+            # already passed the bounded parser; metadata suffixes are never
+            # copied to entity state or diagnostics.
+            accepted_ack = None
+            if not retained and not duplicate:
+                accepted_ack = (f"ACK STATUS:{parsed['status']},{parsed['status_position']}"
+                                if parsed else command_ack)
+            legacy_ack_uncertain = (
+                accepted_ack is None
+                or (self.state.legacy_ack_uncertain
+                    and accepted_ack not in ("ACK PED OPEN", "ACK PED CLOSE", "ACK FULL CLOSE"))
+            )
             self.state = replace(
                 self.state,
-                last_ack=payload,
+                last_ack=accepted_ack,
+                legacy_ack_uncertain=legacy_ack_uncertain,
                 pedestrian_open_pending=(
                     True if self.uses_position_feedback
-                    and not getattr(msg, "retain", False)
-                    and payload.split(";", 1)[0].strip() == "ACK PED OPEN"
+                    and not retained
+                    and command_ack == "ACK PED OPEN"
                     else self.state.pedestrian_open_pending
                 ),
             )
@@ -1056,6 +1074,7 @@ class PW200Client:
         position = self.state.position
         position_received = state.position_received
         last_ack = state.last_ack
+        legacy_ack_uncertain = state.legacy_ack_uncertain
 
         if not metadata_invalid and status_present and not status_valid:
             # Malformed status cannot confirm a shadow-derived endpoint.
@@ -1066,7 +1085,10 @@ class PW200Client:
                     position = None
                     position_received = False
                     last_ack = None
+                    legacy_ack_uncertain = True
         elif not metadata_invalid and status_present and status_valid:
+            if not getattr(msg, "retain", False) and not getattr(msg, "dup", False):
+                legacy_ack_uncertain = False
             if not (self.uses_access_mode_feedback and self.state.position_received):
                 gate_state = self.decode_gate_state(raw_status)
 
@@ -1089,6 +1111,7 @@ class PW200Client:
             wbt_version=_reported_metadata(reported, "WBT VER", state.wbt_version, _reported_text),
             raw_status=raw_status if not metadata_invalid and status_valid else None,
             last_ack=None if metadata_invalid else last_ack,
+            legacy_ack_uncertain=metadata_invalid or legacy_ack_uncertain,
         )
 
         if metadata_invalid:
