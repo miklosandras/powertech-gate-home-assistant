@@ -460,7 +460,9 @@ class PW200Client:
         """Apply verified legacy feedback without treating PED as a mode."""
         text, position = parsed["status"], parsed["status_position"]
         word = text.rsplit(" ", 1)[-1]
-        mode = self.state.opening_mode
+        # A gap in physical observations may hide a complete movement cycle.
+        # Do not infer the current access mode from expired feedback.
+        mode = self.state.opening_mode if self.live_feedback_available else "unknown"
         if word == "CLOSED" and position <= 5:
             gate_state, mode = STATE_CLOSED, "closed"
         elif word == "OPENING":
@@ -780,6 +782,9 @@ class PW200Client:
                 return
             position = max(0, min(100, position))
 
+            mode = self.state.opening_mode
+            if self.uses_access_mode_feedback and not self.live_feedback_available:
+                mode = "unknown"
             self.state = replace(
                 self.state,
                 position=position,
@@ -790,7 +795,7 @@ class PW200Client:
                 status_received=False,
                 status_text=None,
                 opening_mode=("closed" if position == 0 else (
-                    "unknown" if self.state.opening_mode == "closed" else self.state.opening_mode
+                    "unknown" if mode == "closed" else mode
                 )),
                 feedback_updated_at=(time.monotonic() if self.uses_access_mode_feedback
                                      else self.state.feedback_updated_at),

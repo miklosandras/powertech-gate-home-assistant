@@ -127,6 +127,64 @@ class PhysicalGateClosedTests(unittest.TestCase):
         self.assertIsNone(cover.PowertechPW200PedestrianCover(self.client).is_closed)
         self.assertEqual(self.client._mqtt.published, [])
 
+    def test_expired_access_mode_is_not_reused_by_ambiguous_status(self):
+        for previous, previous_position, previous_mode in (
+            ("PED OPENED", 98, "full"),
+            ("SINGLE STOPPED", 25, "pedestrian"),
+        ):
+            for status in ("PED OPENING", "PED CLOSING", "PED STOPPED"):
+                with self.subTest(previous=previous, status=status):
+                    self.setUp()
+                    full = cover.PowertechPW200Cover(self.client)
+                    ped = cover.PowertechPW200PedestrianCover(self.client)
+                    with patch.object(api.time, "monotonic", return_value=100):
+                        self.status(previous, previous_position)
+                        self.assertEqual(self.client.state.opening_mode, previous_mode)
+                    with patch.object(api.time, "monotonic", return_value=161):
+                        self.assertFalse(self.entity.available)
+                        self.status(status, 25)
+                        self.assertTrue(self.entity.is_on)
+                        self.assertEqual(self.client.state.opening_mode, "unknown")
+                        self.assertIsNone(full.is_closed)
+                        self.assertIsNone(ped.is_closed)
+                        self.status("SINGLE STOPPED", 25)
+                        self.assertTrue(full.is_closed)
+                        self.assertFalse(ped.is_closed)
+                    self.assertEqual(self.client._mqtt.published, [])
+
+    def test_expired_access_mode_is_not_reused_by_nonzero_position(self):
+        for previous, previous_position in (("PED OPENED", 98), ("SINGLE STOPPED", 25)):
+            with self.subTest(previous=previous):
+                self.setUp()
+                full = cover.PowertechPW200Cover(self.client)
+                ped = cover.PowertechPW200PedestrianCover(self.client)
+                with patch.object(api.time, "monotonic", return_value=100):
+                    self.status(previous, previous_position)
+                with patch.object(api.time, "monotonic", return_value=161):
+                    self.assertIsNone(self.entity.is_on)
+                    receive(self.client, self.client._topic_position, "40")
+                    self.assertTrue(self.entity.is_on)
+                    self.assertEqual(self.client.state.opening_mode, "unknown")
+                    self.assertIsNone(full.is_closed)
+                    self.assertIsNone(ped.is_closed)
+                    self.status("PED OPENED", 98)
+                    self.assertFalse(full.is_closed)
+                    self.assertTrue(ped.is_closed)
+                self.assertEqual(self.client._mqtt.published, [])
+
+    def test_fresh_access_mode_is_preserved_during_known_cycle(self):
+        with patch.object(api.time, "monotonic", return_value=100):
+            self.status("SINGLE STOPPED", 25)
+        with patch.object(api.time, "monotonic", return_value=160):
+            self.status("PED CLOSING", 15)
+            self.assertEqual(self.client.state.opening_mode, "pedestrian")
+            receive(self.client, self.client._topic_position, "10")
+            self.assertEqual(self.client.state.opening_mode, "pedestrian")
+            self.assertTrue(self.entity.is_on)
+            self.status("PED CLOSED", 0)
+            self.assertFalse(self.entity.is_on)
+        self.assertEqual(self.client._mqtt.published, [])
+
     def test_bad_retained_and_shadow_updates_cannot_confirm_closure(self):
         self.status("SINGLE STOPPED", 25)
         for payload in ("ACK STATUS:PED CLOSED,101", "ACK FULL CLOSE"):
