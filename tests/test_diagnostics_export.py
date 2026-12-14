@@ -161,6 +161,76 @@ class DiagnosticsExportTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(disconnected["mqtt_connected"])
         self.assertIsNone(disconnected["position"])
 
+    async def test_mqtt_disconnect_codes_are_private_and_invalidate_feedback(self):
+        class OpaqueReason:
+            def __init__(self, value):
+                self.value = value
+
+            def __str__(self):
+                return "PRIVATE_REASON_TEXT"
+
+            def __int__(self):
+                return 128
+
+        for reason, expected in (
+            (OpaqueReason(128), "128"), (0, "0"), (255, "255"),
+            (OpaqueReason(-1), "unknown"), (OpaqueReason(256), "unknown"),
+            (OpaqueReason(True), "unknown"), (OpaqueReason("128"), "unknown"),
+            (True, "unknown"), ("128", "unknown"),
+            ("PRIVATE_RAW_REASON", "unknown"), (None, "unknown"),
+        ):
+            self.client._connected.set()
+            self.status()
+            with self.assertLogs(api.__name__, level="WARNING") as captured:
+                self.client._on_disconnect(None, None, None, reason)
+            result = (await self.export())["device"]
+            self.assertIn(f"code={expected} ", captured.output[0])
+            self.assertNotIn("PRIVATE_", " ".join(captured.output))
+            self.assertEqual(self.client.last_disconnect_reason, expected)
+            self.assertEqual(result["last_disconnect_reason"], expected)
+            self.assertFalse(result["mqtt_connected"])
+            self.assertFalse(result["live_feedback_available"])
+            self.assertIsNone(result["position"])
+            self.assertEqual(result["feedback_state"], "unavailable")
+
+    async def test_export_rejects_unvalidated_disconnect_reason(self):
+        for reason, expected in (
+            (None, None), ("0", "0"), ("255", "255"), ("unknown", "unknown"),
+            ("PRIVATE_RAW_REASON", "unknown"), ("256", "unknown"),
+            ("-1", "unknown"), ("001", "unknown"), ("1\n", "unknown"),
+            (128, "unknown"), (True, "unknown"),
+        ):
+            self.client._last_disconnect_reason = reason
+            result = (await self.export())["device"]
+            self.assertEqual(result["last_disconnect_reason"], expected)
+
+    async def test_connect_logs_only_code_and_preserves_failure_handling(self):
+        class OpaqueReason:
+            def __init__(self, value, is_failure):
+                self.value = value
+                self.is_failure = is_failure
+
+            def __str__(self):
+                return "PRIVATE_CONNECT_REASON"
+
+        self.client._on_disconnect(None, None, None, 128)
+        mqtt = self.client._mqtt
+        with self.assertLogs(api.__name__, level="INFO") as captured:
+            self.client._on_connect(mqtt, None, None, OpaqueReason(135, True))
+        self.assertIn("code=135", captured.output[0])
+        self.assertNotIn("PRIVATE_", " ".join(captured.output))
+        self.assertFalse(self.client.is_connected)
+        self.assertEqual(self.client.last_disconnect_reason, "128")
+        self.assertEqual(mqtt.subscriptions, [])
+        with self.assertLogs(api.__name__, level="INFO") as captured:
+            self.client._on_connect(mqtt, None, None, OpaqueReason(0, False))
+        self.assertIn("code=0", captured.output[0])
+        self.assertNotIn("PRIVATE_", " ".join(captured.output))
+        self.assertTrue(self.client.is_connected)
+        self.assertIsNone((await self.export())["device"]["last_disconnect_reason"])
+        self.assertEqual(len(mqtt.subscriptions), 5)
+        self.assertEqual(mqtt.published, [])
+
     async def test_snapshot_replaced_during_export_is_not_reported_as_fresh(self):
         clock = types.SimpleNamespace(monotonic=lambda: 0.0)
         with patch.object(api, "time", clock):

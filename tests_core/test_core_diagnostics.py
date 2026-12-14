@@ -140,3 +140,64 @@ async def test_diagnostics_unvalidated_metadata(hass, monkeypatch):
         assert config[key] is None
     for key in ("model", "firmware", "uart_version", "online", "pin_verified"):
         assert result["device"][key] is None
+
+
+async def test_mqtt_reason_codes_are_private(hass, monkeypatch, caplog):
+    """Real Paho reason objects and opaque values must remain diagnostic-only."""
+    from paho.mqtt.packettypes import PacketTypes
+    from paho.mqtt.reasoncodes import ReasonCode
+
+    caplog.set_level(logging.INFO, logger=api.__name__)
+    entry, client, (mqtt,) = await setup_test_gate(hass, monkeypatch)
+
+    class OpaqueReason:
+        value = "PRIVATE_REASON_VALUE"
+        is_failure = True
+
+        def __str__(self):
+            return "PRIVATE_REASON_TEXT"
+
+        def __int__(self):
+            return 128
+
+    rejected = ReasonCode(PacketTypes.CONNACK, identifier=135)
+    await hass.async_add_executor_job(mqtt.on_connect, mqtt, None, None, rejected)
+    assert not client.is_connected
+    assert not mqtt.subscriptions
+    await hass.async_add_executor_job(mqtt.on_connect, mqtt, None, None, OpaqueReason())
+    assert not client.is_connected
+    assert not mqtt.subscriptions
+
+    accepted = ReasonCode(PacketTypes.CONNACK, identifier=0)
+    await hass.async_add_executor_job(mqtt.on_connect, mqtt, None, None, accepted)
+    await hass.async_block_till_done()
+    assert client.is_connected
+    assert len(mqtt.subscriptions) == 5
+    assert (await export(hass, entry, client, mqtt))["device"]["last_disconnect_reason"] is None
+
+    for reason, expected in (
+        (ReasonCode(PacketTypes.DISCONNECT, identifier=128), "128"),
+        (OpaqueReason(), "unknown"),
+    ):
+        await hass.async_add_executor_job(mqtt.on_disconnect, mqtt, None, None, reason)
+        await hass.async_block_till_done()
+        result = await export(hass, entry, client, mqtt)
+        assert result["device"]["last_disconnect_reason"] == expected
+        assert not result["device"]["mqtt_connected"]
+        assert "PRIVATE_" not in json.dumps(result)
+        await hass.async_add_executor_job(mqtt.on_connect, mqtt, None, None, accepted)
+        await hass.async_block_till_done()
+        assert (await export(hass, entry, client, mqtt))["device"]["last_disconnect_reason"] is None
+
+    client._last_disconnect_reason = "PRIVATE_STORED_REASON"
+    result = await export(hass, entry, client, mqtt)
+    assert result["device"]["last_disconnect_reason"] == "unknown"
+    assert "PRIVATE_" not in json.dumps(result)
+    logs = "\n".join(record.getMessage() for record in caplog.records
+                     if record.name == api.__name__)
+    assert "PRIVATE_" not in logs
+    assert "Powertech MQTT connect result: code=135" in logs
+    assert "Powertech MQTT connect result: code=0" in logs
+    assert "code=128 disconnect_count=" in logs
+    assert "code=unknown disconnect_count=" in logs
+    assert not mqtt.publishes
