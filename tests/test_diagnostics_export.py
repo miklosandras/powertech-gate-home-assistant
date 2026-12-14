@@ -257,6 +257,59 @@ class DiagnosticsExportTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(self.client.state, fresh)
             self.assertEqual(self.client._mqtt.published, [])
 
+    async def test_invalid_diagnostic_scalar_types_do_not_change_live_feedback(self):
+        valid = {"IP": "192.0.2.42", "WiFi MAC": "02:00:00:00:00:AB",
+                 "WBT VER": "P3.6", "Connected": True}
+
+        def shadow(reported):
+            receive(self.client, self.client._topic_shadow_ok,
+                    json.dumps({"state": {"reported": reported}}))
+
+        self.status()
+        stamp = self.client.state.feedback_updated_at
+        for key, attr, values in (
+            ("IP", "ip_address", ([], {"value": "PRIVATE_IP"}, True, 42, "")),
+            ("WiFi MAC", "wifi_mac", ([], {"value": "PRIVATE_MAC"}, True, 42, "PRIVATE_MAC")),
+            ("WBT VER", "wbt_version", ([], {"value": "PRIVATE_FW"}, True, 3.6, "")),
+            ("Connected", "online", ([], {"value": "PRIVATE_ONLINE"}, "true", 1, 1.0)),
+        ):
+            for index, invalid in enumerate(values):
+                with self.subTest(key=key, index=index):
+                    shadow(valid)
+                    with self.assertLogs(api.__name__, level="DEBUG") as captured:
+                        shadow({key: invalid})
+                    self.assertIsNone(getattr(self.client.state, attr))
+                    self.assertTrue(any(r.levelname == "WARNING" for r in captured.records))
+                    self.assertNotIn("PRIVATE_", " ".join(captured.output))
+                    self.assertIs(self.client.physical_gate_closed, True)
+                    self.assertEqual(self.client.state.feedback_updated_at, stamp)
+                    self.assertFalse(self.client.state.feedback_metadata_invalid)
+                    result = await self.export()
+                    self.assertEqual(result["device"]["feedback_state"], "fresh")
+                    self.assertNotIn("PRIVATE_", json.dumps(result))
+                    shadow(valid)
+                    self.assertEqual(getattr(self.client.state, attr), valid[key])
+        self.assertEqual(self.client._mqtt.published, [])
+
+    async def test_diagnostic_metadata_partial_updates_and_explicit_null(self):
+        def shadow(reported):
+            receive(self.client, self.client._topic_shadow_update,
+                    json.dumps({"state": {"reported": reported}}))
+
+        shadow({"IP": "192.0.2.42", "WiFi MAC": "02:00:00:00:00:AB",
+                "WBT VER": "P3.6", "Connected": False})
+        shadow({"WBT VER": "P3.7"})
+        self.assertEqual(self.client.state.ip_address, "192.0.2.42")
+        self.assertEqual(self.client.state.wifi_mac, "02:00:00:00:00:AB")
+        self.assertEqual(self.client.state.wbt_version, "P3.7")
+        self.assertIs(self.client.state.online, False)
+        with self.assertNoLogs(api.__name__, level="WARNING"):
+            shadow({"IP": None, "WiFi MAC": None, "WBT VER": None, "Connected": None})
+        for name in ("ip_address", "wifi_mac", "wbt_version", "online"):
+            self.assertIsNone(getattr(self.client.state, name))
+        self.assertFalse(self.client.state.feedback_metadata_invalid)
+        self.assertEqual(self.client._mqtt.published, [])
+
     async def test_invalid_metadata_is_unavailable_not_legacy_feedback(self):
         self.status()
         self.assertEqual((await self.export())["device"]["feedback_state"], "fresh")
@@ -287,3 +340,41 @@ class DiagnosticsExportTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["feedback_state"], "not_applicable")
                 self.assertFalse(result["live_feedback_available"])
                 self.assertEqual(result["position"], 42)
+
+
+class RegistryMetadataTests(unittest.TestCase):
+    def setUp(self):
+        modules = {name: types.ModuleType(name) for name in (
+            "homeassistant", "homeassistant.helpers", "homeassistant.helpers.device_registry",
+            "powertech_gate.const",
+        )}
+        registry = modules["homeassistant.helpers.device_registry"]
+        registry.CONNECTION_NETWORK_MAC = "mac"
+        registry.DeviceInfo = dict
+        modules["powertech_gate.const"].DOMAIN = DOMAIN
+        modules["powertech_gate.api"] = api
+        with patch.dict(sys.modules, modules):
+            spec = importlib.util.spec_from_file_location(
+                "powertech_gate.device", ROOT / "custom_components/powertech_gate/device.py",
+            )
+            self.device = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(self.device)
+        self.client = make_client()
+
+    def test_mac_registry_accepts_only_complete_hex_address(self):
+        expected = "02:00:00:00:00:AB"
+        for raw in ("0200000000ab", "02:00:00:00:00:ab", "02-00-00-00-00-ab",
+                    "0200.0000.00ab", "02 00 00 00 00 ab", " 02:00:00:00:00:AB "):
+            with self.subTest(raw=raw):
+                self.assertEqual(self.device.format_mac(raw), expected)
+                self.client.state.wifi_mac = raw
+                self.assertEqual(self.device.build_device_info(self.client)["connections"],
+                                 {("mac", expected)})
+        for raw in (None, "", True, 123, [], {"PRIVATE_MAC": True},
+                    ["02:00:00:00:00:AB"], "PRIVATE_MAC", "GG:00:00:00:00:AB",
+                    "02:00:00:00:00", "02/00/00/00/00/AB",
+                    "00:00:00:00:00:00", "FF:FF:FF:FF:FF:FF"):
+            with self.subTest(raw=raw):
+                self.assertIsNone(self.device.format_mac(raw))
+                self.client.state.wifi_mac = raw
+                self.assertEqual(self.device.build_device_info(self.client)["connections"], set())

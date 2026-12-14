@@ -4,7 +4,10 @@ import json
 import logging
 from types import SimpleNamespace
 
+from homeassistant.helpers import device_registry as dr
+
 from custom_components.powertech_gate import api
+from custom_components.powertech_gate.const import DOMAIN
 from custom_components.powertech_gate.diagnostics import async_get_config_entry_diagnostics
 from tests_core.test_core_lifecycle import ENDPOINT, SOURCE, THING, connect, receive, setup_test_gate
 
@@ -254,4 +257,74 @@ async def test_invalid_shadow_envelopes_and_valid_recovery(hass, monkeypatch, ca
                      if record.name == api.__name__)
     assert "Invalid Powertech shadow JSON" in logs
     assert "Invalid Powertech shadow structure" in logs
+    assert "PRIVATE_" not in logs
+
+async def test_invalid_scalar_metadata_does_not_corrupt_registry(hass, monkeypatch, caplog):
+    """Malformed optional metadata cannot enter the registry or disrupt feedback."""
+    caplog.set_level(logging.DEBUG, logger=api.__name__.rsplit(".", 1)[0])
+    entry, client, (mqtt,) = await setup_test_gate(hass, monkeypatch)
+    await connect(hass, mqtt)
+    registry = dr.async_get(hass)
+
+    def current_device():
+        lookup = getattr(registry, "async_get_device_by_identifier", None)
+        if lookup is not None:
+            return lookup((DOMAIN, THING), entry.entry_id)
+        return registry.async_get_device(identifiers={(DOMAIN, THING)})
+
+    async def shadow(reported):
+        await receive(hass, mqtt, client._topic_shadow_ok,
+                      json.dumps({"state": {"reported": reported}}))
+
+    # UART 2 deliberately keeps the background status poll outside its scope.
+    await shadow({"DEV INFO": "P190,PS19001,V02", "UART VER": 2,
+                  "WBT VER": "P3.6", "Connected": True,
+                  "IP": "192.0.2.42", "WiFi MAC": "02-00-00-00-00-ab"})
+    await receive(hass, mqtt, client._topic_position, "55")
+    device = current_device()
+    assert device is not None
+    device_id = device.id
+    connections = set(device.connections)
+    assert connections == {(dr.CONNECTION_NETWORK_MAC, "02:00:00:00:00:ab")}
+    assert device.sw_version == "P3.6"
+    assert client.state.wifi_mac == "02:00:00:00:00:AB"
+    publishes = tuple(mqtt.publishes)
+
+    for malformed in (
+        {"IP": ["PRIVATE_IP"], "WiFi MAC": {"private": "PRIVATE_MAC"},
+         "WBT VER": ["PRIVATE_FW"], "Connected": "PRIVATE_ONLINE"},
+        {"IP": 123, "WiFi MAC": "00:00:00:00:00:00",
+         "WBT VER": 3.6, "Connected": 1},
+    ):
+        await shadow(malformed)
+        assert client.state.ip_address is None
+        assert client.state.wifi_mac is None
+        assert client.state.wbt_version is None
+        assert client.state.online is None
+        assert not client.state.feedback_metadata_invalid
+        assert client.state.position == 55
+        assert current_device().id == device_id
+        assert set(current_device().connections) == connections
+        result = (await export(hass, entry, client, mqtt))["device"]
+        assert result["position"] == 55
+        assert result["firmware"] is None
+        assert result["online"] is None
+        assert "PRIVATE_" not in json.dumps(result)
+
+    await shadow({"IP": "192.0.2.43", "WiFi MAC": "0200.0000.00ab",
+                  "WBT VER": "P3.7", "Connected": False})
+    assert client.state.ip_address == "192.0.2.43"
+    assert client.state.wifi_mac == "02:00:00:00:00:AB"
+    assert client.state.wbt_version == "P3.7"
+    assert client.state.online is False
+    assert client.state.position == 55
+    assert current_device().id == device_id
+    assert set(current_device().connections) == connections
+    assert current_device().sw_version == "P3.7"
+    assert tuple(mqtt.publishes) == publishes
+    assert not mqtt.rejected
+    logs = "\n".join(record.getMessage() for record in caplog.records
+                     if record.name.startswith(api.__name__.rsplit(".", 1)[0]))
+    assert "Invalid Powertech shadow metadata" in logs
+    assert "Could not refresh Powertech device registry metadata" not in logs
     assert "PRIVATE_" not in logs
