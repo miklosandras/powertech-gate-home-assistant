@@ -282,8 +282,8 @@ class PowertechPW200ConfigFlow(
                 12.0,
             )
             _LOGGER.debug(
-                "Powertech candidate validation uuid=%s valid=%s capabilities=%s",
-                thing_id[:8],
+                "Powertech candidate validation fingerprint=%s valid=%s capabilities=%s",
+                _device_fingerprint(thing_id),
                 valid,
                 capabilities,
             )

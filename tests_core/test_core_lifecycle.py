@@ -88,7 +88,9 @@ async def discover_uart(hass, mqtt):
     )
 
 
-async def setup_test_gate(hass: HomeAssistant, monkeypatch, extra_data=None):
+async def setup_test_gate(
+    hass: HomeAssistant, monkeypatch, extra_data=None, *, omit_fields=(), options=None,
+):
     """Load an actual config entry using only the guarded fake transport."""
     transports = []
 
@@ -98,24 +100,27 @@ async def setup_test_gate(hass: HomeAssistant, monkeypatch, extra_data=None):
         return transport
 
     monkeypatch.setattr(api.mqtt, "Client", create_transport)
+    data = {
+        "endpoint": ENDPOINT,
+        "thing_id": THING,
+        "source_id": SOURCE,
+        "cert_path": "synthetic-cert.pem",
+        "key_path": "synthetic-key.pem",
+        "device_type": "PS19001",
+        "pedestrian_supported": True,
+        **(extra_data or {}),
+    }
+    for key in omit_fields:
+        del data[key]
     entry = ConfigEntry(
         domain=DOMAIN,
         title="Synthetic gate",
-        data={
-            "endpoint": ENDPOINT,
-            "thing_id": THING,
-            "source_id": SOURCE,
-            "cert_path": "synthetic-cert.pem",
-            "key_path": "synthetic-key.pem",
-            "device_type": "PS19001",
-            "pedestrian_supported": True,
-            **(extra_data or {}),
-        },
+        data=data,
         unique_id=THING,
         version=1,
         minor_version=1,
         source=SOURCE_USER,
-        options={},
+        options=options or {},
         subentries_data=(),
         discovery_keys=MappingProxyType({}),
     )
