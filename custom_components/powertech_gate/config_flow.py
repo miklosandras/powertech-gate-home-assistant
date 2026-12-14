@@ -318,9 +318,8 @@ class PowertechPW200ConfigFlow(
                 errors["base"] = "cannot_connect"
 
             except Exception:
-                _LOGGER.exception(
-                    "Unexpected Powertech login error"
-                )
+                # Backend exceptions may contain credentials or private URLs.
+                _LOGGER.error("Unexpected Powertech login error")
                 errors["base"] = "unknown"
 
             else:
@@ -499,33 +498,25 @@ class PowertechPW200ConfigFlow(
                 )
 
         except CertificateProvisionError:
-            _LOGGER.exception(
-                "Powertech certificate creation failed"
-            )
+            _LOGGER.error("Powertech certificate creation failed")
             return self.async_abort(
                 reason="certificate_failed"
             )
 
         except PolicyAttachError:
-            _LOGGER.exception(
-                "Powertech AWS policy attach failed"
-            )
+            _LOGGER.error("Powertech AWS policy attach failed")
             return self.async_abort(
                 reason="policy_failed"
             )
 
         except (CannotConnect, InvalidAuth):
-            _LOGGER.exception(
-                "Powertech backend provisioning failed"
-            )
+            _LOGGER.error("Powertech backend provisioning failed")
             return self.async_abort(
                 reason="cannot_connect"
             )
 
         except Exception:
-            _LOGGER.exception(
-                "Unexpected Powertech provisioning error"
-            )
+            _LOGGER.error("Unexpected Powertech provisioning error")
             return self.async_abort(
                 reason="provision_failed"
             )
@@ -635,7 +626,7 @@ class PowertechPW200ConfigFlow(
             except CannotConnect:
                 errors["base"] = "cannot_connect"
             except Exception:
-                _LOGGER.exception("Unexpected reconfigure login error")
+                _LOGGER.error("Unexpected reconfigure login error")
                 errors["base"] = "unknown"
             else:
                 selected = next(
@@ -663,7 +654,7 @@ class PowertechPW200ConfigFlow(
                     except (CannotConnect, InvalidAuth):
                         return self.async_abort(reason="cannot_connect")
                     except Exception:
-                        _LOGGER.exception("Unexpected reconfigure provisioning error")
+                        _LOGGER.error("Unexpected reconfigure provisioning error")
                         return self.async_abort(reason="provision_failed")
 
                     if not protocol_validated:
@@ -758,9 +749,7 @@ class PowertechPW200ConfigFlow(
                 errors["base"] = "file_not_found"
 
             except Exception:
-                _LOGGER.exception(
-                    "Manual certificate validation failed"
-                )
+                _LOGGER.error("Manual certificate validation failed")
                 errors[
                     "base"
                 ] = "invalid_certificate"
