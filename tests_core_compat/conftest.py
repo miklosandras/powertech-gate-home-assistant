@@ -15,7 +15,6 @@ async def hass(tmp_path, monkeypatch):
     instance.config.skip_pip = True
     instance.config.skip_pip_packages = []
     loader.async_setup(instance)
-    instance.auth = await auth.auth_manager_from_config(instance, [], [])
     instance.config_entries = ConfigEntries(instance, {"homeassistant": {}})
 
     # Hardware/system inventory and OS process probes are not part of this
@@ -38,6 +37,7 @@ async def hass(tmp_path, monkeypatch):
     loop.set_exception_handler(capture_exception)
     try:
         assert await bootstrap.async_load_base_functionality(instance)
+        instance.auth = await auth.auth_manager_from_config(instance, [], [])
         instance.set_state(CoreState.running)
         yield instance
     finally:
