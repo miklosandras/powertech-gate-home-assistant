@@ -57,10 +57,13 @@ async def test_diagnostics_freshness_and_private_logs(hass, monkeypatch, caplog)
     assert initial["feedback_state"] == "unavailable"
     assert initial["position"] is None
 
-    await receive(hass, mqtt, client._topic_cmd_tx, "ACK STATUS:PED CLOSED,0")
-    stamp = client.state.feedback_updated_at
-    assert stamp is not None
+    # Use an exactly representable initial timestamp near the real clock.
+    # Adding the expiry interval to an arbitrary float may round upward.
+    stamp = float(int(api.time.monotonic()))
     with monkeypatch.context() as clock:
+        clock.setattr(api, "time", SimpleNamespace(monotonic=lambda: stamp))
+        await receive(hass, mqtt, client._topic_cmd_tx, "ACK STATUS:PED CLOSED,0")
+        assert client.state.feedback_updated_at == stamp
         clock.setattr(api, "time", SimpleNamespace(monotonic=lambda: stamp + api.FEEDBACK_MAX_AGE))
         result = await export(hass, entry, client, mqtt)
         device = result["device"]

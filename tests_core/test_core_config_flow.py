@@ -242,7 +242,17 @@ async def test_reconfigure_pin_preserves_entry_until_verified(hass, monkeypatch)
     assert entry.data["protocol_validated"] is True
     assert entry.data["device_label"] != original_data.get("device_label")
     assert_not_persisted(entry)
+    # async_update_and_abort updates only the entry; the current flow does
+    # not schedule a reload. Do not imply that real credentials are applied
+    # during reconfigure. Explicit reload must preserve data and options.
+    assert len(transports) == 2 and not transports[0].stopped
+    updated_data = dict(entry.data)
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
+    assert dict(entry.data) == updated_data and dict(entry.options) == original_options
     assert len(transports) == 3 and transports[0].stopped
+    assert hass.data[DOMAIN][entry.entry_id].device_label == updated_data["device_label"]
     assert all(not transport.rejected for transport in transports)
 
 
