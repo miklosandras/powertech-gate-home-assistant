@@ -10,10 +10,30 @@ from unittest.mock import patch
 
 from test_position_feedback import api, cover, sensor, make_client, receive
 class Clock:
-    def __init__(self): self.now = 0.0
+    def __init__(self):
+        self.now = 0.0
+        self.timers = []
+
     def __call__(self): return self.now
+
+    def call_later(self, delay, callback):
+        handle = types.SimpleNamespace(when=self.now + delay, callback=callback,
+                                       cancelled=False)
+        handle.cancel = lambda: setattr(handle, "cancelled", True)
+        self.timers.append(handle)
+        return handle
+
+    def advance(self, duration):
+        end = self.now + duration
+        while due := [t for t in self.timers if not t.cancelled and t.when <= end]:
+            timer = min(due, key=lambda t: t.when)
+            self.timers.remove(timer)
+            self.now = timer.when
+            timer.callback()
+        self.now = end
+
     async def sleep(self, duration):
-        self.now += duration
+        self.advance(duration)
         await asyncio.sleep(0)
 
 
@@ -186,6 +206,119 @@ class PollerTests(unittest.IsolatedAsyncioTestCase):
             [f"WARNING:{type(self.poller).__module__}:"
              "Powertech status poll failed (RuntimeError)"],
         )
+
+    async def test_feedback_expires_during_poll_backoff(self):
+        full = cover.PowertechPW200Cover(self.client)
+        positions = sensor.PowertechPositionSensor(self.client)
+        writes = []
+        requests = []
+        self.client.add_listener(lambda: writes.append(
+            (self.clock(), full.available, full.is_closed, positions.available)))
+
+        async def failure(method):
+            requests.append(self.clock())
+            return False
+
+        async def stop_at_75(duration):
+            if self.clock() + duration >= 75:
+                self.clock.advance(75 - self.clock())
+                raise asyncio.CancelledError
+            await self.clock.sleep(duration)
+
+        self.poller.sleep = stop_at_75
+        with patch.object(api, "time", types.SimpleNamespace(monotonic=self.clock)):
+            receive(self.client, self.client._topic_cmd_tx, "ACK STATUS:PED CLOSED,0")
+            self.assertTrue(full.available)
+            with patch.object(asyncio.get_running_loop(), "call_later", self.clock.call_later):
+                with self.assertRaises(asyncio.CancelledError):
+                    await self.poller.run(failure)
+
+        expired = [item for item in writes if not item[1]]
+        self.assertEqual(len(expired), 1)
+        self.assertGreater(expired[0][0], 60)
+        self.assertLessEqual(expired[0][0], 60.2)
+        self.assertEqual(expired[0][1:], (False, None, False))
+        self.assertEqual(requests, [0, 20, 60])
+        self.assertEqual(self.client._mqtt.published, [])
+        self.assertFalse(any(not t.cancelled for t in self.clock.timers))
+
+    async def test_feedback_expires_while_executor_waits_and_refresh_reschedules(self):
+        full = cover.PowertechPW200Cover(self.client)
+        writes = []
+        self.client.add_listener(lambda: writes.append((self.clock(), full.available)))
+
+        async def pending_executor(method):
+            await self.clock.sleep(50)
+            receive(self.client, self.client._topic_position, "0")
+            await self.clock.sleep(25)
+            self.assertTrue(full.available)
+            await self.clock.sleep(40)
+            raise asyncio.CancelledError
+
+        with patch.object(api, "time", types.SimpleNamespace(monotonic=self.clock)):
+            receive(self.client, self.client._topic_cmd_tx, "ACK STATUS:PED CLOSED,0")
+            with patch.object(asyncio.get_running_loop(), "call_later", self.clock.call_later):
+                with self.assertRaises(asyncio.CancelledError):
+                    await self.poller.run(pending_executor)
+
+        expired = [when for when, available in writes if not available]
+        self.assertEqual(len(expired), 1)
+        self.assertGreater(expired[0], 110)
+        self.assertLessEqual(expired[0], 110.2)
+        self.assertEqual(self.client._mqtt.published, [])
+        self.assertFalse(self.poller.waiting)
+
+    async def test_cancelled_poller_removes_expiry_timer_and_listener(self):
+        full = cover.PowertechPW200Cover(self.client)
+        writes = []
+        self.client.add_listener(lambda: writes.append(full.available))
+        listeners = set(self.client._listeners)
+
+        queued_callbacks = []
+
+        async def cancelled_executor(method):
+            self.assertEqual(len([t for t in self.clock.timers if not t.cancelled]), 1)
+            queued_callbacks.extend(self.client._listeners - listeners)
+            raise asyncio.CancelledError
+
+        with patch.object(api, "time", types.SimpleNamespace(monotonic=self.clock)):
+            receive(self.client, self.client._topic_cmd_tx, "ACK STATUS:PED CLOSED,0")
+            with patch.object(asyncio.get_running_loop(), "call_later", self.clock.call_later):
+                with self.assertRaises(asyncio.CancelledError):
+                    await self.poller.run(cancelled_executor)
+            self.assertEqual(self.client._listeners, listeners)
+            self.assertEqual(len(queued_callbacks), 1)
+            queued_callbacks[0]()  # Simulate a listener already queued before unload.
+            self.assertFalse(any(not t.cancelled for t in self.clock.timers))
+            self.clock.advance(61)
+            self.assertEqual(writes, [True])
+
+    async def test_disconnect_cancels_old_expiry_and_new_feedback_rearms_it(self):
+        full = cover.PowertechPW200Cover(self.client)
+        writes = []
+        self.client.add_listener(lambda: writes.append((self.clock(), full.available)))
+
+        async def pending_executor(method):
+            await self.clock.sleep(10)
+            self.client._on_disconnect(None, None, None, 0)
+            self.assertFalse(any(not t.cancelled for t in self.clock.timers))
+            await self.clock.sleep(65)
+            self.client._connected.set()
+            receive(self.client, self.client._topic_cmd_tx, "ACK STATUS:PED CLOSED,0")
+            await self.clock.sleep(61)
+            raise asyncio.CancelledError
+
+        with patch.object(api, "time", types.SimpleNamespace(monotonic=self.clock)):
+            receive(self.client, self.client._topic_cmd_tx, "ACK STATUS:PED CLOSED,0")
+            with patch.object(asyncio.get_running_loop(), "call_later", self.clock.call_later):
+                with self.assertRaises(asyncio.CancelledError):
+                    await self.poller.run(pending_executor)
+
+        self.assertEqual(writes[:3], [(0, True), (10, False), (75, True)])
+        self.assertEqual(len(writes), 4)
+        self.assertAlmostEqual(writes[-1][0], 135.1)
+        self.assertFalse(writes[-1][1])
+        self.assertEqual(self.client._mqtt.published, [])
 
     async def test_fast_window_is_bounded_and_resets_after_closed(self):
         self.client.state = replace(self.client.state, status_received=True,

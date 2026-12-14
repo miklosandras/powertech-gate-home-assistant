@@ -10,6 +10,7 @@ IDLE_INTERVAL = 10.0
 MOVING_INTERVAL = 2.0
 RESPONSE_TIMEOUT = 8.0
 FAST_WINDOW = 90.0
+FEEDBACK_MAX_AGE = 60.0
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -64,7 +65,54 @@ class StatusPoller:
             self.active_since = None
         return IDLE_INTERVAL
 
+    def _watch_feedback_expiry(self, call_later):
+        """Notify listeners at expiry independently of the polling cadence."""
+        active = True
+        timer = None
+
+        def refresh():
+            nonlocal timer
+            if not active:
+                return
+            if timer is not None:
+                timer.cancel()
+                timer = None
+            stamp = self.client.state.feedback_updated_at
+            if stamp is not None and self.client.live_feedback_available:
+                # The freshness boundary is inclusive. Check just after it.
+                remaining = FEEDBACK_MAX_AGE - (self.clock() - stamp)
+                timer = call_later(max(0.0, remaining) + 0.1, expire)
+
+        def expire():
+            nonlocal timer
+            timer = None
+            if not active:
+                return
+            if self.client.live_feedback_available:
+                # Feedback may have arrived before its listener ran.
+                refresh()
+            else:
+                self.client._notify()
+
+        def stop():
+            nonlocal active
+            active = False
+            remove_listener()
+            if timer is not None:
+                timer.cancel()
+
+        remove_listener = self.client.add_listener(refresh)
+        refresh()
+        return stop
+
     async def run(self, executor):
+        stop_watching = self._watch_feedback_expiry(asyncio.get_running_loop().call_later)
+        try:
+            await self._poll(executor)
+        finally:
+            stop_watching()
+
+    async def _poll(self, executor):
         while True:
             ready = (self.client.uses_access_mode_feedback and self.client.is_connected
                      and self.client.state.uart_version == 1)
@@ -77,7 +125,6 @@ class StatusPoller:
             except Exception as err:
                 self.failures += 1
                 _LOGGER.warning("Powertech status poll failed (%s)", type(err).__name__)
-            # Idle snapshots need not be written every second; nevertheless a
-            # timeout must make stale feedback unavailable to the entity layer.
+            # Publish poll diagnostics; freshness expiry has its own timer.
             self.client._notify()
             await self.sleep(max(0.1, self.interval() - (self.clock() - started)))

@@ -15,7 +15,7 @@ import uuid
 import paho.mqtt.client as mqtt
 
 from .legacy_status import parse_status_reply
-from .status_feedback import StatusPoller
+from .status_feedback import FEEDBACK_MAX_AGE, StatusPoller
 
 from .const import (
     DEFAULT_PORT,
@@ -446,7 +446,7 @@ class PW200Client:
     def live_feedback_available(self) -> bool:
         stamp = self.state.feedback_updated_at
         return (self.is_connected and self.uses_access_mode_feedback
-                and stamp is not None and time.monotonic() - stamp <= 60)
+                and stamp is not None and time.monotonic() - stamp <= FEEDBACK_MAX_AGE)
 
     @property
     def physical_gate_closed(self) -> bool | None:
