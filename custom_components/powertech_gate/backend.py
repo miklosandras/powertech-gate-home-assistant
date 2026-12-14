@@ -103,14 +103,14 @@ def _request(
 
             try:
                 result = json.loads(raw)
-            except json.JSONDecodeError as err:
+            except json.JSONDecodeError:
                 raise CannotConnect(
-                    f"Invalid JSON returned by {path}"
-                ) from err
+                    "Invalid JSON returned by Powertech backend"
+                ) from None
 
             if not isinstance(result, dict):
                 raise CannotConnect(
-                    f"Unexpected JSON type returned by {path}"
+                    "Unexpected JSON type returned by Powertech backend"
                 )
 
             return result
@@ -124,14 +124,15 @@ def _request(
             pass
 
         if err.code in (401, 403):
-            raise InvalidAuth("Powertech authentication failed") from err
+            raise InvalidAuth("Powertech authentication failed") from None
 
         raise CannotConnect(
             f"Powertech backend HTTP error {err.code}"
-        ) from err
+        ) from None
 
-    except (urllib.error.URLError, TimeoutError, OSError) as err:
-        raise CannotConnect(str(err)) from err
+    except (urllib.error.URLError, TimeoutError, OSError):
+        # The original exception can contain a URL, credentials or local paths.
+        raise CannotConnect("Powertech backend request failed") from None
 
 
 def login(username: str, password: str) -> str:
@@ -629,18 +630,16 @@ def create_user_certificate(
         "private_key_pem",
     )
 
-    if not all(
-        (
-            endpoint,
-            certificate_arn,
-            certificate_pem,
-            private_key,
-        )
-    ):
-        safe_keys = ", ".join(sorted(response.keys()))
+    missing = [name for name, value in (
+        ("endpoint", endpoint),
+        ("certificate_arn", certificate_arn),
+        ("certificate_pem", certificate_pem),
+        ("private_key", private_key),
+    ) if not value]
+    if missing:
+        # Only fixed field names are safe; response keys are untrusted.
         raise CertificateProvisionError(
-            "Incomplete certificate response. "
-            f"Received fields: {safe_keys}"
+            f"Incomplete certificate response. Missing fields: {', '.join(missing)}"
         )
 
     endpoint_text = str(endpoint)
@@ -680,8 +679,8 @@ def attach_policy(
             },
             authorization=f"Bearer {access_token}",
         )
-    except (InvalidAuth, CannotConnect) as err:
-        raise PolicyAttachError(str(err)) from err
+    except (InvalidAuth, CannotConnect):
+        raise PolicyAttachError("Powertech AWS policy attach failed") from None
 
 
 def save_credentials(
