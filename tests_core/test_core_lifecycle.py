@@ -90,12 +90,13 @@ async def discover_uart(hass, mqtt):
 
 async def setup_test_gate(
     hass: HomeAssistant, monkeypatch, extra_data=None, *, omit_fields=(), options=None,
+    transport_class=OfflineMQTT,
 ):
     """Load an actual config entry using only the guarded fake transport."""
     transports = []
 
     def create_transport(*args, **kwargs):
-        transport = OfflineMQTT(*args, **kwargs)
+        transport = transport_class(*args, **kwargs)
         transports.append(transport)
         return transport
 

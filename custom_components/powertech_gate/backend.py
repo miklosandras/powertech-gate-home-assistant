@@ -15,6 +15,7 @@ import logging
 import json
 import os
 from pathlib import Path
+import tempfile
 import urllib.error
 import urllib.request
 
@@ -684,6 +685,33 @@ def attach_policy(
         raise PolicyAttachError(str(err)) from err
 
 
+def discard_candidate_credentials(
+    base_directory: str,
+    cert_path: str,
+    key_path: str,
+) -> None:
+    """Remove only the two files in a generated candidate directory."""
+    certificate = Path(cert_path)
+    key = Path(key_path)
+    target = certificate.parent
+    if (
+        target.parent != Path(base_directory)
+        or not target.name.startswith("candidate-")
+        or certificate.name != "client.crt.pem"
+        or key != target / "client.key.pem"
+        or target.is_symlink()
+    ):
+        raise ValueError("Not an owned Powertech credential candidate")
+
+    # Never recursively remove directories or follow a symlink to a file.
+    certificate.unlink(missing_ok=True)
+    key.unlink(missing_ok=True)
+    try:
+        target.rmdir()
+    except FileNotFoundError:
+        pass
+
+
 def save_credentials(
     base_directory: str,
     *,
@@ -691,32 +719,27 @@ def save_credentials(
     certificate_pem: str,
     private_key: str,
 ) -> tuple[str, str]:
-    """Save certificate/key under the HA config directory."""
-    target = Path(base_directory) / uuid
-    target.mkdir(parents=True, exist_ok=True)
-
-    try:
-        os.chmod(target, 0o700)
-    except OSError:
-        pass
-
+    """Write a new private pair without modifying any existing credentials."""
+    base = Path(base_directory)
+    base.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # mkdtemp creates a private, unique directory (0700). The identifier is
+    # hashed rather than used as a filesystem path.
+    target = Path(tempfile.mkdtemp(prefix=f"candidate-{_fingerprint(uuid)}-", dir=base))
     cert_path = target / "client.crt.pem"
     key_path = target / "client.key.pem"
 
-    cert_path.write_text(
-        certificate_pem.strip() + "\n",
-        encoding="utf-8",
-    )
-    key_path.write_text(
-        private_key.strip() + "\n",
-        encoding="utf-8",
-    )
-
     try:
-        os.chmod(cert_path, 0o600)
-        os.chmod(key_path, 0o600)
-    except OSError:
-        pass
+        for path, pem in ((cert_path, certificate_pem), (key_path, private_key)):
+            # Exclusive creation with private permissions from the first write.
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(pem.strip() + "\n")
+    except BaseException:
+        try:
+            discard_candidate_credentials(base_directory, str(cert_path), str(key_path))
+        except (OSError, ValueError):
+            _LOGGER.warning("Could not clean incomplete Powertech credential candidate")
+        raise
 
     return str(cert_path), str(key_path)
 

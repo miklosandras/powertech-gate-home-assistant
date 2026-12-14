@@ -1,10 +1,15 @@
 """Real Core config flows; synthetic backend, certificate validation and MQTT."""
 
+import asyncio
 import hashlib
 import json
 import logging
+from pathlib import Path
+import ssl
 from types import SimpleNamespace
 from unittest.mock import Mock
+
+import pytest
 
 from homeassistant.config_entries import ConfigEntryState, SOURCE_RECONFIGURE, SOURCE_USER
 from homeassistant.data_entry_flow import FlowResultType
@@ -19,19 +24,83 @@ from tests_core.test_core_lifecycle import (
 
 LOGIN_INPUT = {"username": "synthetic-account", "password": "synthetic-password"}
 TOKEN = "synthetic-access-token"
-CREDENTIALS = (ENDPOINT, "synthetic-cert.pem", "synthetic-key.pem")
+NEW_CERTIFICATE = "SYNTHETIC_NEW_CERT"
+NEW_KEY = "SYNTHETIC_NEW_KEY"
+OLD_CERTIFICATE = "SYNTHETIC_OLD_CERT"
+OLD_KEY = "SYNTHETIC_OLD_KEY"
 
 
-def install_account_fakes(monkeypatch, *, model="PS19001", pin=True, valid=True, existing=None):
+def read_pair(pair):
+    return tuple(Path(path).read_text().strip() for path in pair)
+
+
+def pair_exists(pair):
+    return all(Path(path).is_file() for path in pair)
+
+
+def candidate_removed(pair):
+    return not Path(pair[0]).parent.exists()
+
+
+async def setup_old_entry(hass, monkeypatch):
+    """Load legacy credential paths and a custom CA with real synthetic files."""
+    def create_files():
+        directory = Path(hass.config.path("powertech_gate", "accounts", THING))
+        directory.mkdir(parents=True)
+        cert, key, ca = (directory / name for name in ("client.crt.pem", "client.key.pem", "ca.pem"))
+        for path, content in ((cert, OLD_CERTIFICATE), (key, OLD_KEY), (ca, "SYNTHETIC_CA")):
+            path.write_text(content)
+        return str(cert), str(key), str(ca)
+
+    cert, key, ca = await hass.async_add_executor_job(create_files)
+
+    class LegacyMQTT(OfflineMQTT):
+        def tls_set(self, **kwargs):
+            assert (kwargs["certfile"], kwargs["keyfile"], kwargs["ca_certs"]) == (cert, key, ca)
+            assert read_pair((cert, key)) == (OLD_CERTIFICATE, OLD_KEY)
+
+    return await setup_test_gate(
+        hass, monkeypatch, {
+            "setup_method": "account", "pin_verified": True,
+            "cert_path": cert, "key_path": key, "ca_path": ca,
+        }, options={"refresh_interval": 180}, transport_class=LegacyMQTT,
+    )
+
+
+
+def install_account_fakes(
+    monkeypatch, *, model="PS19001", pin=True, valid=True, existing=None, tls_error=False,
+):
     """Use real discovery and candidate shadow parsing without any external I/O."""
     login = Mock(return_value=TOKEN)
     request = Mock(return_value={"admin_devices": [{
         "uuid": THING, "device_type": model, "endpoint": ENDPOINT,
     }]})
-    provision = Mock(return_value=CREDENTIALS)
-    validate_files = Mock()
+    certificate = Mock(return_value=(ENDPOINT, "synthetic-arn", NEW_CERTIFICATE, NEW_KEY))
+    attach_policy = Mock()
+    pairs = []
+
+    def provision_pair(**kwargs):
+        result = backend.provision(**kwargs)
+        pairs.append(result[1:])
+        return result
+
+    provision = Mock(side_effect=provision_pair)
+    provision.pairs = pairs
+    provision.certificate = certificate
+    provision.attach_policy = attach_policy
+
+    def check_files(cert, key, ca):
+        assert (cert, key) in pairs
+        assert read_pair((cert, key)) == (NEW_CERTIFICATE, NEW_KEY)
+        if tls_error:
+            raise ssl.SSLError("Synthetic certificate validation failure")
+
+    validate_files = Mock(side_effect=check_files)
     monkeypatch.setattr(config_flow, "login", login)
     monkeypatch.setattr(backend, "_request", request)
+    monkeypatch.setattr(backend, "create_user_certificate", certificate)
+    monkeypatch.setattr(backend, "attach_policy", attach_policy)
     monkeypatch.setattr(config_flow, "provision", provision)
     monkeypatch.setattr(api.PW200Client, "validate_files", validate_files)
     transports = existing if existing is not None else []
@@ -43,7 +112,16 @@ def install_account_fakes(monkeypatch, *, model="PS19001", pin=True, valid=True,
     if pin:
         reported["WBT PIN"] = ENCODED_PIN
 
-    class CandidateMQTT(OfflineMQTT):
+    class CredentialMQTT(OfflineMQTT):
+        """No TLS or real sockets; verify the exact synthetic pair is present."""
+
+        def tls_set(self, **kwargs):
+            self.credentials = (kwargs["certfile"], kwargs["keyfile"])
+            self.ca_path = kwargs["ca_certs"]
+            assert self.credentials in pairs
+            assert read_pair(self.credentials) == (NEW_CERTIFICATE, NEW_KEY)
+
+    class CandidateMQTT(CredentialMQTT):
         """A validation session accepts only the read-only shadow GET."""
 
         def loop_start(self):
@@ -68,7 +146,7 @@ def install_account_fakes(monkeypatch, *, model="PS19001", pin=True, valid=True,
     def create_transport(*args, **kwargs):
         # Subsequent instances are loaded entries, kept disconnected unless
         # a test explicitly simulates the connection.
-        cls = CandidateMQTT if len(transports) == first_candidate else OfflineMQTT
+        cls = CandidateMQTT if len(transports) == first_candidate else CredentialMQTT
         transport = cls(*args, **kwargs)
         transports.append(transport)
         return transport
@@ -119,7 +197,10 @@ async def test_account_config_flow_requires_correct_pin(hass, monkeypatch, caplo
     login.assert_called_once_with(LOGIN_INPUT["username"], LOGIN_INPUT["password"])
     request.assert_called_once()
     provision.assert_called_once()
-    validate_files.assert_called_once_with(CREDENTIALS[1], CREDENTIALS[2], None)
+    pair, = provision.pairs
+    validate_files.assert_called_once_with(*pair, None)
+    provision.certificate.assert_called_once_with(TOKEN)
+    provision.attach_policy.assert_called_once()
     candidate, = transports
     assert_candidate_stopped(candidate)
 
@@ -140,6 +221,8 @@ async def test_account_config_flow_requires_correct_pin(hass, monkeypatch, caplo
     assert entry.data["experimental_model"] is False
     assert_not_persisted(entry)
     assert len(transports) == 2 and not transports[1].publishes
+    assert (entry.data["cert_path"], entry.data["key_path"]) == pair
+    assert await hass.async_add_executor_job(pair_exists, pair)
     logs = "\n".join(record.getMessage() for record in caplog.records
                      if record.name == config_flow.__name__)
     assert "Powertech candidate validation" in logs
@@ -150,7 +233,9 @@ async def test_account_config_flow_requires_correct_pin(hass, monkeypatch, caplo
 
 async def test_unknown_model_without_pin_is_experimental(hass, monkeypatch):
     """Keep the existing no-PIN policy, without exposing a pedestrian cover."""
-    *_, transports = install_account_fakes(monkeypatch, model="UNKNOWN_TEST_MODEL", pin=False)
+    _, _, provision, _, transports = install_account_fakes(
+        monkeypatch, model="UNKNOWN_TEST_MODEL", pin=False,
+    )
     result = await account_flow(hass)
     assert result["type"] == FlowResultType.CREATE_ENTRY
     await hass.async_block_till_done()
@@ -161,6 +246,9 @@ async def test_unknown_model_without_pin_is_experimental(hass, monkeypatch):
     assert entry.data["pedestrian_supported"] is False
     assert entry.data["experimental_model"] is True
     assert_not_persisted(entry)
+    pair, = provision.pairs
+    assert (entry.data["cert_path"], entry.data["key_path"]) == pair
+    assert await hass.async_add_executor_job(pair_exists, pair)
     candidate, loaded = transports
     assert_candidate_stopped(candidate)
     registry = er.async_get(hass)
@@ -176,13 +264,15 @@ async def test_unknown_model_without_pin_is_experimental(hass, monkeypatch):
 
 async def test_missing_shadow_status_rejects_candidate(hass, monkeypatch):
     """Actual protocol-validation timeout never creates an entry."""
-    *_, transports = install_account_fakes(monkeypatch, valid=False)
+    _, _, provision, _, transports = install_account_fakes(monkeypatch, valid=False)
     result = await account_flow(hass)
     assert result["type"] == FlowResultType.ABORT
     assert result["reason"] == "unsupported_protocol"
     assert not hass.config_entries.async_entries(DOMAIN)
     candidate, = transports
     assert_candidate_stopped(candidate)
+    await hass.async_block_till_done()
+    assert await hass.async_add_executor_job(candidate_removed, provision.pairs[0])
 
 
 async def test_legacy_entry_keeps_defaults_and_options(hass, monkeypatch):
@@ -209,51 +299,164 @@ async def test_legacy_entry_keeps_defaults_and_options(hass, monkeypatch):
     assert all(not transport.publishes and not transport.rejected for transport in transports)
 
 
-async def test_reconfigure_pin_preserves_entry_until_verified(hass, monkeypatch):
-    """Check config-entry state/options only; provisioning is a fake."""
-    entry, _, transports = await setup_test_gate(
-        hass, monkeypatch, {"setup_method": "account", "pin_verified": True},
-        options={"refresh_interval": 180},
-    )
-    original_data = dict(entry.data)
-    original_options = dict(entry.options)
-    install_account_fakes(monkeypatch, existing=transports)
+async def start_reconfigure(hass, entry):
     manager = hass.config_entries.flow
     result = await manager.async_init(DOMAIN, context={
         "source": SOURCE_RECONFIGURE, "entry_id": entry.entry_id,
     })
     assert result["step_id"] == "reconfigure"
-    result = await manager.async_configure(result["flow_id"], LOGIN_INPUT)
+    return await manager.async_configure(result["flow_id"], LOGIN_INPUT)
+
+
+async def assert_old_entry_unchanged(hass, entry, data, options, transport):
+    assert dict(entry.data) == data and dict(entry.options) == options
+    pair = (data["cert_path"], data["key_path"])
+    assert await hass.async_add_executor_job(read_pair, pair) == (OLD_CERTIFICATE, OLD_KEY)
+    assert entry.state is ConfigEntryState.LOADED and not transport.stopped
+
+
+async def test_reconfigure_pin_preserves_entry_until_verified(hass, monkeypatch):
+    """Actual synthetic files survive wrong PIN; correct PIN switches and reloads."""
+    entry, _, transports = await setup_old_entry(hass, monkeypatch)
+    original_data = dict(entry.data)
+    original_options = dict(entry.options)
+    _, _, provision, validate_files, _ = install_account_fakes(monkeypatch, existing=transports)
+    manager = hass.config_entries.flow
+    result = await start_reconfigure(hass, entry)
     assert result["type"] == FlowResultType.FORM and result["step_id"] == "pin"
-    assert dict(entry.data) == original_data and dict(entry.options) == original_options
+    pair, = provision.pairs
+    assert pair != (original_data["cert_path"], original_data["key_path"])
+    await assert_old_entry_unchanged(hass, entry, original_data, original_options, transports[0])
+    validate_files.assert_called_once_with(*pair, original_data["ca_path"])
+    assert transports[1].ca_path == original_data["ca_path"]
     assert_candidate_stopped(transports[1])
+
     result = await manager.async_configure(result["flow_id"], {"pin": "123456"})
     assert result["type"] == FlowResultType.FORM and result["errors"]["base"] == "invalid_pin"
-    assert dict(entry.data) == original_data and dict(entry.options) == original_options
-    assert len(transports) == 2 and not transports[0].stopped
+    await assert_old_entry_unchanged(hass, entry, original_data, original_options, transports[0])
+    assert len(transports) == 2
+    assert await hass.async_add_executor_job(pair_exists, pair)
+
     result = await manager.async_configure(result["flow_id"], {"pin": SYNTHETIC_PIN})
     assert result["type"] == FlowResultType.ABORT and result["reason"] == "reconfigure_successful"
     await hass.async_block_till_done()
     assert entry.state is ConfigEntryState.LOADED
     assert dict(entry.options) == original_options
-    assert entry.data["source_id"] == SOURCE
-    assert entry.data["thing_id"] == THING
-    assert entry.data["pin_verified"] is True
-    assert entry.data["protocol_validated"] is True
+    assert entry.data["source_id"] == SOURCE and entry.data["thing_id"] == THING
+    assert entry.data["pin_verified"] is True and entry.data["protocol_validated"] is True
     assert entry.data["device_label"] != original_data.get("device_label")
+    assert (entry.data["cert_path"], entry.data["key_path"]) == pair
+    assert entry.data["ca_path"] == original_data["ca_path"]
     assert_not_persisted(entry)
-    # async_update_and_abort updates only the entry; the current flow does
-    # not schedule a reload. Do not imply that real credentials are applied
-    # during reconfigure. Explicit reload must preserve data and options.
-    assert len(transports) == 2 and not transports[0].stopped
-    updated_data = dict(entry.data)
-    assert await hass.config_entries.async_reload(entry.entry_id)
-    await hass.async_block_till_done()
-    assert entry.state is ConfigEntryState.LOADED
-    assert dict(entry.data) == updated_data and dict(entry.options) == original_options
     assert len(transports) == 3 and transports[0].stopped
-    assert hass.data[DOMAIN][entry.entry_id].device_label == updated_data["device_label"]
+    assert transports[2].credentials == pair and transports[2].ca_path == original_data["ca_path"]
+    assert hass.data[DOMAIN][entry.entry_id].device_label == entry.data["device_label"]
+    assert await hass.async_add_executor_job(read_pair, pair) == (NEW_CERTIFICATE, NEW_KEY)
+    assert await hass.async_add_executor_job(
+        read_pair, (original_data["cert_path"], original_data["key_path"])
+    ) == (OLD_CERTIFICATE, OLD_KEY)
     assert all(not transport.rejected for transport in transports)
+
+
+async def test_reconfigure_abort_discards_only_candidate(hass, monkeypatch):
+    """A cancelled PIN form does not alter the loaded entry or its files."""
+    entry, _, transports = await setup_old_entry(hass, monkeypatch)
+    data, options = dict(entry.data), dict(entry.options)
+    _, _, provision, _, _ = install_account_fakes(monkeypatch, existing=transports)
+    result = await start_reconfigure(hass, entry)
+    assert result["step_id"] == "pin"
+    pair, = provision.pairs
+    assert await hass.async_add_executor_job(pair_exists, pair)
+    hass.config_entries.flow.async_abort(result["flow_id"])
+    await hass.async_block_till_done()
+    assert await hass.async_add_executor_job(candidate_removed, pair)
+    await assert_old_entry_unchanged(hass, entry, data, options, transports[0])
+    assert len(transports) == 2
+    assert_candidate_stopped(transports[1])
+
+
+@pytest.mark.parametrize("tls_error", [False, True])
+async def test_reconfigure_failed_validation_discards_candidate(hass, monkeypatch, tls_error):
+    """Both protocol rejection and TLS validation failure preserve old files."""
+    entry, _, transports = await setup_old_entry(hass, monkeypatch)
+    data, options = dict(entry.data), dict(entry.options)
+    _, _, provision, _, _ = install_account_fakes(
+        monkeypatch, existing=transports, valid=False, tls_error=tls_error,
+    )
+    result = await start_reconfigure(hass, entry)
+    assert result["type"] == FlowResultType.ABORT
+    assert result["reason"] == ("provision_failed" if tls_error else "unsupported_protocol")
+    await hass.async_block_till_done()
+    assert await hass.async_add_executor_job(candidate_removed, provision.pairs[0])
+    await assert_old_entry_unchanged(hass, entry, data, options, transports[0])
+    assert len(transports) == (1 if tls_error else 2)
+    if not tls_error:
+        assert_candidate_stopped(transports[1])
+
+
+async def test_reconfigure_without_pin_reloads_after_valid_shadow(hass, monkeypatch):
+    """Keep the existing no-PIN policy, but reload only after validation."""
+    entry, _, transports = await setup_old_entry(hass, monkeypatch)
+    old_pair = (entry.data["cert_path"], entry.data["key_path"])
+    options = dict(entry.options)
+    _, _, provision, _, _ = install_account_fakes(monkeypatch, existing=transports, pin=False)
+    result = await start_reconfigure(hass, entry)
+    assert result["type"] == FlowResultType.ABORT and result["reason"] == "reconfigure_successful"
+    await hass.async_block_till_done()
+    pair, = provision.pairs
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.data["pin_verified"] is False and entry.data["protocol_validated"] is True
+    assert dict(entry.options) == options
+    assert (entry.data["cert_path"], entry.data["key_path"]) == pair
+    assert len(transports) == 3 and transports[0].stopped
+    assert_candidate_stopped(transports[1])
+    assert transports[2].credentials == pair
+    assert await hass.async_add_executor_job(read_pair, old_pair) == (OLD_CERTIFICATE, OLD_KEY)
+    assert await hass.async_add_executor_job(read_pair, pair) == (NEW_CERTIFICATE, NEW_KEY)
+
+
+@pytest.mark.parametrize("remove_flow", [False, True])
+async def test_account_abort_during_preparation_cleans_after_validation(hass, monkeypatch, remove_flow):
+    """Request cancellation or flow removal must not create an entry."""
+    _, _, provision, _, transports = install_account_fakes(monkeypatch)
+    ready = asyncio.Event()
+    proceed = asyncio.Event()
+    original_validate = config_flow.PowertechPW200ConfigFlow._async_validate_candidate
+
+    async def pause_validation(flow, **kwargs):
+        ready.set()
+        await proceed.wait()
+        return await original_validate(flow, **kwargs)
+
+    monkeypatch.setattr(config_flow.PowertechPW200ConfigFlow, "_async_validate_candidate", pause_validation)
+    manager = hass.config_entries.flow
+    result = await manager.async_init(DOMAIN, context={"source": SOURCE_USER})
+    result = await manager.async_configure(result["flow_id"], {"next_step_id": "account"})
+    flow_id = result["flow_id"]
+    task = asyncio.create_task(manager.async_configure(flow_id, LOGIN_INPUT))
+    try:
+        await asyncio.wait_for(ready.wait(), timeout=10)
+        pair, = provision.pairs
+        assert await hass.async_add_executor_job(pair_exists, pair)
+        if remove_flow:
+            manager.async_abort(flow_id)
+        else:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert await hass.async_add_executor_job(pair_exists, pair)
+    finally:
+        proceed.set()
+    if remove_flow:
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    await hass.async_block_till_done()
+    assert not hass.config_entries.async_entries(DOMAIN)
+    assert await hass.async_add_executor_job(candidate_removed, pair)
+    candidate, = transports
+    assert_candidate_stopped(candidate)
+    if any(flow["flow_id"] == flow_id for flow in manager.async_progress()):
+        manager.async_abort(flow_id)
 
 
 async def test_manual_setup_rejects_missing_certificate(hass, tmp_path, monkeypatch):
