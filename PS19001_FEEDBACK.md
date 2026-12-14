@@ -26,8 +26,14 @@ Shadows continue updating metadata but cannot overwrite observed live state.
 A disconnect or loss of validated model/UART scope invalidates cached physical
 feedback; returning to the supported scope requires a fresh observation. After
 expiry, ambiguous observations cannot reuse the previous access mode.
-An independent position event clears old direction; position zero closes both
-modes. Command acknowledgements alone do not establish physical closure.
+An independent position event clears old direction. A zero travel value alone
+does not confirm closure: both mode covers and the whole-gateway sensor report
+unknown until a fresh CLOSED status (raw position 0–5) establishes closure.
+A zero event consistent with a still-fresh CLOSED observation preserves that
+observation without renewing its expiry time. Positive position feedback
+invalidates closure. Command acknowledgements alone do not establish physical
+closure. Unconfirmed fresh feedback remains eligible for the existing bounded
+fast polling window; timeouts and backoff are unchanged.
 
 ## Access modes and physical state
 
@@ -41,6 +47,7 @@ left and right leaves:
 | OPEN or OPENED with position 95–100 | open | closed |
 | Movement without an identified mode | unknown | unknown |
 | Closing after an identified mode | active mode closing | other mode closed |
+| Zero position without fresh CLOSED status | unknown | unknown |
 | Stale or disconnected | unavailable | unavailable |
 
 A closed car-mode cover does not mean the whole gateway is physically shut.
@@ -49,7 +56,8 @@ default for PS19001 / UART 1, including delayed UART metadata after startup.
 It uses the opening device class: **Open** (`on`) means the gateway is not
 closed, including pedestrian opening, full opening and motion before the mode
 is known. **Closed** (`off`) confirms closure from fresh controller feedback.
-It becomes **unavailable** on disconnection or expired feedback.
+It is **unknown** for zero-position-only feedback without a fresh CLOSED
+status and becomes **unavailable** on disconnection or expired feedback.
 
 Security conditions must require this sensor to be explicitly **off**; unknown
 or unavailable is not confirmation of closure. It uses the same cloud feedback,
@@ -113,8 +121,12 @@ The clean PR removes experimental capture services and alternative protocol
 probes. Its offline tests are separate from the physical testing of the prior
 development build. No new physical movement was initiated for PR preparation.
 
-Before merge or release, independently validate STOP behavior, interrupted and
-reversed cycles, and the ordering of zero-position events versus CLOSED status
-at the end of movement. Also verify entity availability, naming and automation
+Synthetic regressions cover contradictory zero-position and non-closed status,
+repeated zero events, reconnect, recovery with CLOSED status and expiry of
+previous closure evidence. Before merge or release, independently validate STOP
+behavior, interrupted and reversed cycles, and the actual ordering of
+zero-position events versus CLOSED status at the end of movement. Non-retained
+messages do not carry a verified sequence or event timestamp; the conservative
+rule cannot prove the physical order of delayed status replies. Also verify entity availability, naming and automation
 conditions in a real Home Assistant installation. Offline fixtures and CI are not
 independent physical safety certification.

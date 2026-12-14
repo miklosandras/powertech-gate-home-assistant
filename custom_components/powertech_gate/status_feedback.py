@@ -56,7 +56,8 @@ class StatusPoller:
         if state != self.last_state and state in ("opening", "closing"):
             self.active_since = self.clock()
         self.last_state = state
-        if self.client.physical_gate_closed is False:
+        # A fresh zero position without CLOSED status is still unconfirmed.
+        if self.client.live_feedback_available and self.client.physical_gate_closed is not True:
             if self.active_since is None:
                 self.active_since = self.clock()
             if self.clock() - self.active_since < FAST_WINDOW:

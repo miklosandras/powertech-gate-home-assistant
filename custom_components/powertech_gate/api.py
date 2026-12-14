@@ -454,7 +454,11 @@ class PW200Client:
             return None
         if self.state.status_received:
             return self.state.gate_state == STATE_CLOSED
-        return self.state.position == 0 if self.state.position_received else None
+        # A zero travel value alone is ambiguous during opening, closing or
+        # an interrupted cycle. Only a fresh CLOSED status establishes closure.
+        if self.state.position_received and self.state.position not in (None, 0):
+            return False
+        return None
 
     def _invalidate_live_feedback(self) -> None:
         """Discard physical observations when their validated scope is lost."""
@@ -791,22 +795,32 @@ class PW200Client:
                 return
             position = max(0, min(100, position))
 
+            access_mode_feedback = self.uses_access_mode_feedback
+            if access_mode_feedback and position == 0 and self.physical_gate_closed is True:
+                # The zero corroborates a fresh CLOSED reply, but does not
+                # renew its timestamp or independently establish closure.
+                self.state = replace(
+                    self.state, position=position, position_received=True,
+                    pedestrian_open_pending=False,
+                )
+                self._notify()
+                return
+
             mode = self.state.opening_mode
-            if self.uses_access_mode_feedback and not self.live_feedback_available:
+            if access_mode_feedback and (position == 0 or not self.live_feedback_available):
                 mode = "unknown"
             self.state = replace(
                 self.state,
                 position=position,
-                gate_state=((STATE_CLOSED if position == 0 else STATE_UNKNOWN)
-                            if self.uses_access_mode_feedback else self.state.gate_state),
+                gate_state=STATE_UNKNOWN if access_mode_feedback else self.state.gate_state,
                 position_received=True,
                 pedestrian_open_pending=False,
                 status_received=False,
                 status_text=None,
-                opening_mode=("closed" if position == 0 else (
+                opening_mode=("closed" if position == 0 and not access_mode_feedback else (
                     "unknown" if mode == "closed" else mode
                 )),
-                feedback_updated_at=(time.monotonic() if self.uses_access_mode_feedback
+                feedback_updated_at=(time.monotonic() if access_mode_feedback
                                      else self.state.feedback_updated_at),
             )
             self._notify()
