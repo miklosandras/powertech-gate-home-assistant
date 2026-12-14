@@ -11,9 +11,11 @@ from unittest.mock import Mock
 
 import pytest
 
+from homeassistant import config_entries as core_config_entries
 from homeassistant.config_entries import (
     ConfigEntryDisabler, ConfigEntryState, SOURCE_RECONFIGURE, SOURCE_USER,
 )
+from homeassistant.core import CoreState
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import entity_registry as er
 
@@ -74,7 +76,7 @@ async def setup_old_entry(hass, monkeypatch, tmp_path):
 
 def install_account_fakes(
     monkeypatch, tmp_path, *, model="PS19001", pin=True, valid=True, existing=None, tls_error=False,
-    fail_new_reload=False, fail_old_reload=False,
+    fail_new_reload=False, old_reload_failures=0, reload_error=ssl.SSLError,
 ):
     """Use real discovery and candidate shadow parsing without any external I/O."""
     # The official newer Core fixture may reuse its config directory. Give
@@ -138,11 +140,13 @@ def install_account_fakes(
                 assert read_pair(self.credentials) == (NEW_CERTIFICATE, NEW_KEY)
 
         def connect(self, host, port, keepalive):
-            if not isinstance(self, CandidateMQTT) and (
-                (self.credentials == old_pair and fail_old_reload)
-                or (self.credentials in pairs and fail_new_reload)
-            ):
-                raise ssl.SSLError("Synthetic runtime reload failure")
+            nonlocal old_reload_failures
+            if not isinstance(self, CandidateMQTT):
+                if self.credentials == old_pair and old_reload_failures:
+                    old_reload_failures -= 1
+                    raise reload_error("Synthetic runtime reload failure")
+                if self.credentials in pairs and fail_new_reload:
+                    raise reload_error("Synthetic runtime reload failure")
             return super().connect(host, port, keepalive)
 
     class CandidateMQTT(CredentialMQTT):
@@ -473,7 +477,7 @@ async def test_failed_rollback_retains_both_pairs(hass, monkeypatch, tmp_path):
     data, options = dict(entry.data), dict(entry.options)
     _, _, provision, _, _ = install_account_fakes(
         monkeypatch, tmp_path, existing=transports, pin=False,
-        fail_new_reload=True, fail_old_reload=True,
+        fail_new_reload=True, old_reload_failures=1,
     )
     result = await start_reconfigure(hass, entry)
     assert result["type"] == FlowResultType.ABORT
@@ -488,6 +492,124 @@ async def test_failed_rollback_retains_both_pairs(hass, monkeypatch, tmp_path):
     assert await hass.async_add_executor_job(
         read_pair, provision.pairs[0],
     ) == (NEW_CERTIFICATE, NEW_KEY)
+    assert all(not transport.rejected for transport in transports)
+
+
+def observe_setup_retries(hass, monkeypatch, entry):
+    """Observe real Core retry scheduling/cancellation and control only test timing."""
+    if hass.state is not CoreState.running:
+        hass.set_state(CoreState.running)
+    original_schedule = core_config_entries.async_call_later
+    timers = []
+
+    def schedule_retry(instance, delay, job):
+        # Keep real timers and cancellation callbacks, but defer expiry until
+        # the test explicitly advances the selected timer.
+        assert instance is hass and delay > 0
+        timer = SimpleNamespace(
+            pair=(entry.data["cert_path"], entry.data["key_path"]),
+            state=entry.state, cancelled=False, delay=delay,
+        )
+        cancel = original_schedule(instance, 3600, job)
+
+        def cancel_retry():
+            timer.cancelled = True
+            cancel()
+
+        def expire():
+            assert not timer.cancelled
+            cancel()
+            return original_schedule(instance, 0, job)
+
+        timer.expire = expire
+        timers.append(timer)
+        return cancel_retry
+
+    monkeypatch.setattr(core_config_entries, "async_call_later", schedule_retry)
+    return timers
+
+
+async def test_transient_activation_retry_cancelled_by_rollback(hass, monkeypatch, tmp_path):
+    """Core cancels the failed new setup retry when restoring the previous entry."""
+    entry, _, transports = await setup_old_entry(hass, monkeypatch, tmp_path)
+    data, options = dict(entry.data), dict(entry.options)
+    old_pair = (data["cert_path"], data["key_path"])
+    timers = observe_setup_retries(hass, monkeypatch, entry)
+    _, _, provision, _, _ = install_account_fakes(
+        monkeypatch, tmp_path, existing=transports, pin=False,
+        fail_new_reload=True, reload_error=ConnectionError,
+    )
+    result = await start_reconfigure(hass, entry)
+    assert result["type"] == FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_rolled_back"
+    await hass.async_block_till_done()
+    pair, = provision.pairs
+    retry, = timers
+    assert retry.state is ConfigEntryState.SETUP_RETRY and retry.pair == pair
+    assert retry.cancelled
+    assert dict(entry.data) == data and dict(entry.options) == options
+    assert entry.state is ConfigEntryState.LOADED
+    assert len(transports) == 4 and transports[0].stopped and transports[2].stopped
+    assert transports[3].credentials == old_pair and transports[3].started
+    assert await hass.async_add_executor_job(read_pair, old_pair) == (OLD_CERTIFICATE, OLD_KEY)
+    assert await hass.async_add_executor_job(candidate_removed, pair)
+    assert all(not transport.rejected for transport in transports)
+
+
+async def test_transient_rollback_retry_uses_previous_credentials(hass, monkeypatch, tmp_path):
+    """If recovery is temporarily unavailable, the remaining Core retry uses old data."""
+    entry, _, transports = await setup_old_entry(hass, monkeypatch, tmp_path)
+    data, options = dict(entry.data), dict(entry.options)
+    old_pair = (data["cert_path"], data["key_path"])
+    timers = observe_setup_retries(hass, monkeypatch, entry)
+    _, _, provision, _, _ = install_account_fakes(
+        monkeypatch, tmp_path, existing=transports,
+        fail_new_reload=True, old_reload_failures=1, reload_error=ConnectionError,
+    )
+    result = await start_reconfigure(hass, entry)
+    assert result["step_id"] == "pin"
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"pin": SYNTHETIC_PIN},
+    )
+    assert result["type"] == FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_rollback_failed"
+    await hass.async_block_till_done()
+    pair, = provision.pairs
+    failed_retry, recovery_retry = timers
+    assert failed_retry.state is recovery_retry.state is ConfigEntryState.SETUP_RETRY
+    assert failed_retry.pair == pair and failed_retry.cancelled
+    assert recovery_retry.pair == old_pair and not recovery_retry.cancelled
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+    assert dict(entry.data) == data and dict(entry.options) == options
+    assert len(transports) == 4 and transports[2].stopped and transports[3].stopped
+    assert await hass.async_add_executor_job(read_pair, pair) == (NEW_CERTIFICATE, NEW_KEY)
+    assert await hass.async_add_executor_job(read_pair, old_pair) == (OLD_CERTIFICATE, OLD_KEY)
+
+    # Advance the remaining real scheduled callback. The old connection only
+    # fails once, so normal Core retry should recover without another UI action.
+    loaded = asyncio.Event()
+
+    def on_state_change():
+        if entry.state is ConfigEntryState.LOADED:
+            loaded.set()
+
+    unsubscribe = entry.async_on_state_change(on_state_change)
+    cancel_expiry = recovery_retry.expire()
+    try:
+        await asyncio.wait_for(loaded.wait(), timeout=10)
+    finally:
+        if not loaded.is_set():
+            cancel_expiry()
+        unsubscribe()
+    await hass.async_block_till_done()
+    assert len(timers) == 2 and len(transports) == 5
+    assert transports[4].credentials == old_pair and transports[4].started
+    assert transports[4].ca_path == data["ca_path"]
+    assert dict(entry.data) == data and dict(entry.options) == options
+    assert entry.state is ConfigEntryState.LOADED
+    # Keep the candidate on disk after the earlier uncertain recovery.
+    assert await hass.async_add_executor_job(read_pair, pair) == (NEW_CERTIFICATE, NEW_KEY)
+    assert await hass.async_add_executor_job(read_pair, old_pair) == (OLD_CERTIFICATE, OLD_KEY)
     assert all(not transport.rejected for transport in transports)
 
 
