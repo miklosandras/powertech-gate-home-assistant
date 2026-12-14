@@ -88,17 +88,20 @@ def _valid_uart_version(value: object) -> bool:
     return type(value) is int and 0 <= value <= 255
 
 
-def _parse_dev_status(value: object) -> list[int] | None:
-    """Accept comma-separated hexadecimal bytes, including all trailing fields."""
+def _parse_hex_bytes(value: object) -> list[int] | None:
+    """Accept comma-separated ASCII hexadecimal bytes, without coercion."""
     if not isinstance(value, str):
         return None
-    parts = value.split(",")
-    if len(parts) < 4:
-        return None
-    parts = [part.strip(" \t") for part in parts]
+    parts = [part.strip(" \t") for part in value.split(",")]
     if not all(re.fullmatch(r"[0-9A-Fa-f]{1,2}", part) for part in parts):
         return None
     return [int(part, 16) for part in parts]
+
+
+def _parse_dev_status(value: object) -> list[int] | None:
+    """Validate all status fields, including bytes beyond the first four."""
+    values = _parse_hex_bytes(value)
+    return values if values is not None and len(values) >= 4 else None
 
 
 @dataclass(slots=True)
@@ -196,8 +199,9 @@ class PW200Client:
         self._manual_reconnect_failures = 0
         self._last_manual_reconnect_at = 0.0
 
-        # Transient only; never persisted or logged.
-        self._decoded_pin: str | None = None
+        # Transient only; never persisted or logged. A reported but invalid
+        # PIN is distinct from a PIN that has never been reported.
+        self._pin_observation: tuple[bool, str | None] = (False, None)
 
         self._topic_shadow_get = (
             f"$aws/things/{thing_id}/shadow/get"
@@ -237,25 +241,22 @@ class PW200Client:
     @property
     def decoded_pin(self) -> str | None:
         """Return the transient gate PIN decoded from the current shadow."""
-        return self._decoded_pin
+        return self._pin_observation[1]
 
     @staticmethod
     def decode_wbt_pin(value: object) -> str | None:
         """Decode EyeOpen's reversible WBT PIN representation."""
-        if not isinstance(value, str) or not value:
+        values = _parse_hex_bytes(value)
+        if values is None or len(values) != 6:
             return None
         try:
-            parts = value.split(",")
-            if len(parts) != 6:
-                return None
             decoded = bytearray()
-            for index, part in enumerate(parts):
-                raw = int(part, 16) & 0xFF
+            for index, raw in enumerate(values):
                 transformed = (~raw) & 0xFF
                 transformed = ((transformed + 1) if index % 2 == 0 else (transformed - 1)) & 0xFF
                 decoded.append(transformed)
             result = decoded.decode("ascii")
-        except (ValueError, UnicodeDecodeError):
+        except UnicodeDecodeError:
             return None
         return result if len(result) == 6 and result.isdigit() else None
 
@@ -402,10 +403,9 @@ class PW200Client:
 
         while time.monotonic() < deadline:
             now = time.monotonic()
-            state = self.state
-            if (not state.feedback_metadata_invalid and _valid_device_info(state.device_info)
-                    and _parse_dev_status(state.raw_status) is not None):
-                return True, self._shadow_capabilities()
+            valid, capabilities, _ = self.shadow_validation_result()
+            if valid:
+                return True, capabilities
 
             if not self.is_connected:
                 with self._shadow_lock:
@@ -506,15 +506,26 @@ class PW200Client:
         )
         return False, self._shadow_capabilities()
 
+    def shadow_validation_result(self) -> tuple[bool, dict[str, bool], str | None]:
+        """Read one validation observation; the PIN itself is never diagnostic data."""
+        with self._shadow_lock:
+            state = self.state
+            pin_reported, pin = self._pin_observation
+        capabilities = {
+            "dev_info": not state.device_info_invalid and _valid_device_info(state.device_info),
+            "dev_status": _parse_dev_status(state.raw_status) is not None,
+            "wbt_version": bool(state.wbt_version),
+            "uart_version": not state.uart_version_invalid and _valid_uart_version(state.uart_version),
+            "pin_verification": pin is not None,
+            "pin_invalid": pin_reported and pin is None,
+        }
+        valid = (not state.feedback_metadata_invalid and capabilities["dev_info"]
+                 and capabilities["dev_status"] and not capabilities["pin_invalid"])
+        return valid, capabilities, pin
+
     def _shadow_capabilities(self) -> dict[str, bool]:
         """Return only boolean capability indicators for diagnostics."""
-        return {
-            "dev_info": not self.state.device_info_invalid and _valid_device_info(self.state.device_info),
-            "dev_status": _parse_dev_status(self.state.raw_status) is not None,
-            "wbt_version": bool(self.state.wbt_version),
-            "uart_version": not self.state.uart_version_invalid and _valid_uart_version(self.state.uart_version),
-            "pin_verification": self._decoded_pin is not None,
-        }
+        return self.shadow_validation_result()[1]
 
     @property
     def system_status_generation(self) -> int:
@@ -1033,9 +1044,12 @@ class PW200Client:
         status_valid = _parse_dev_status(raw_status) is not None
         if status_present and not status_valid:
             _LOGGER.warning("Invalid Powertech shadow device status")
-        decoded_pin = self.decode_wbt_pin(reported.get("WBT PIN"))
-        if decoded_pin is not None:
-            self._decoded_pin = decoded_pin
+        pin_observation = self._pin_observation
+        if "WBT PIN" in reported:
+            decoded_pin = self.decode_wbt_pin(reported["WBT PIN"])
+            pin_observation = (True, decoded_pin)
+            if decoded_pin is None:
+                _LOGGER.warning("Invalid Powertech shadow PIN metadata")
 
         previous_access_mode_feedback = self.uses_access_mode_feedback
         gate_state = self.state.gate_state
@@ -1081,10 +1095,14 @@ class PW200Client:
             # Invalid metadata is not a legacy model fallback. Clear evidence
             # atomically and require corrected metadata and a new observation.
             self._invalidate_live_feedback(updated)
+            with self._shadow_lock:
+                self._pin_observation = pin_observation
             self._notify()
             return
 
-        self.state = updated
+        with self._shadow_lock:
+            self.state = updated
+            self._pin_observation = pin_observation
         # A model or UART metadata change can leave the validated feedback
         # scope without an MQTT disconnect. Never revive its cached evidence.
         if ((previous_access_mode_feedback or self.state.feedback_updated_at is not None)

@@ -206,6 +206,66 @@ class ShadowDiagnosticsTests(unittest.TestCase):
                 self.assertTrue(self.client.wait_for_shadow_capabilities(0.01)[0])
         self.assertEqual(self.mqtt.published, [])
 
+    def test_pin_decoder_accepts_only_six_hex_bytes_for_ascii_digits(self):
+        pin = "901234"
+        encoded = ",".join(f"{(-ord(char) - 2 * (i % 2)) % 256:02x}"
+                           for i, char in enumerate(pin))
+        first, rest = encoded.split(",", 1)
+        valid = (encoded, encoded.upper(), " " + encoded.replace(",", ", ") + " ")
+        for value in valid:
+            self.assertEqual(api.PW200Client.decode_wbt_pin(value), pin)
+        invalid = (None, True, [], {}, 0, "", "00,00,00,00,00,00",
+                   encoded + ",00", first + "," + rest.rsplit(",", 1)[0],
+                   "1" + first + "," + rest, "+" + first + "," + rest,
+                   "0x" + first + "," + rest, first[0] + "_" + first[1] + "," + rest,
+                   "PRIVATE_PIN_PAYLOAD")
+        for value in invalid:
+            with self.subTest(value=value):
+                self.assertIsNone(api.PW200Client.decode_wbt_pin(value))
+
+    def test_invalid_pin_report_never_becomes_missing_pin(self):
+        self.client._connected.set()
+        pin = "901234"
+        encoded = ",".join(f"{(-ord(char) - 2 * (i % 2)) % 256:02x}"
+                           for i, char in enumerate(pin))
+
+        def shadow(reported):
+            self.client._on_message(self.mqtt, None, types.SimpleNamespace(
+                topic=self.client._topic_shadow_ok,
+                payload=json.dumps({"state": {"reported": reported}}).encode(),
+            ))
+
+        def check_rejected():
+            with patch.object(api.time, "monotonic", side_effect=[100., 101., 102., 131.]):
+                with patch.object(api.time, "sleep"), self.assertLogs(api.__name__, level="WARNING"):
+                    valid, capabilities = self.client.wait_for_shadow_capabilities(0.01)
+            self.assertFalse(valid)
+            self.assertTrue(capabilities["pin_invalid"])
+            self.assertFalse(capabilities["pin_verification"])
+            self.assertIsNone(self.client.decoded_pin)
+
+        shadow({"DEV INFO": "P190,PS20088D,V02", "DEV STATUS": "00,00,00,80"})
+        self.assertTrue(self.client.wait_for_shadow_capabilities(0.01)[0])
+        self.assertIsNone(self.client.decoded_pin)
+        for value in (None, [], False, "", "PRIVATE_PIN_PAYLOAD", "00,00,00,00,00,00"):
+            with self.subTest(value=value):
+                with self.assertLogs(api.__name__, level="DEBUG") as captured:
+                    shadow({"WBT PIN": value})
+                self.assertTrue(any(record.levelname == "WARNING" for record in captured.records))
+                self.assertNotIn("PRIVATE_", " ".join(captured.output))
+                check_rejected()
+                shadow({"Connected": True})
+                check_rejected()
+                shadow({"WBT PIN": encoded})
+                self.assertEqual(self.client.decoded_pin, pin)
+                valid, capabilities = self.client.wait_for_shadow_capabilities(0.01)
+                self.assertTrue(valid)
+                self.assertTrue(capabilities["pin_verification"])
+                self.assertFalse(capabilities["pin_invalid"])
+                shadow({"Connected": False})
+                self.assertEqual(self.client.decoded_pin, pin)
+        self.assertEqual(self.mqtt.published, [])
+
     def test_get_rejected_logs_only_numeric_code(self):
         msg = types.SimpleNamespace(
             topic=self.client._topic_shadow_err,

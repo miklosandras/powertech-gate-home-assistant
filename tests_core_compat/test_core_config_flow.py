@@ -3,6 +3,8 @@
 from tests_core.test_core_config_flow import (
     test_account_abort_during_preparation_cleans_after_validation,
     test_account_config_flow_requires_correct_pin,
+    test_invalid_reported_pin_rejects_account_flow,
+    test_reconfigure_rechecks_pin_after_successful_wait,
     test_legacy_entry_keeps_defaults_and_options,
     test_failed_reconfiguration_reload_restores_previous_entry,
     test_failed_rollback_retains_both_pairs,
@@ -23,6 +25,8 @@ from tests_core.test_core_config_flow import (
 __all__ = [
     "test_account_abort_during_preparation_cleans_after_validation",
     "test_account_config_flow_requires_correct_pin",
+    "test_invalid_reported_pin_rejects_account_flow",
+    "test_reconfigure_rechecks_pin_after_successful_wait",
     "test_legacy_entry_keeps_defaults_and_options",
     "test_failed_reconfiguration_reload_restores_previous_entry",
     "test_failed_rollback_retains_both_pairs",

@@ -76,6 +76,7 @@ async def setup_old_entry(hass, monkeypatch, tmp_path):
 
 def install_account_fakes(
     monkeypatch, tmp_path, *, model="PS19001", pin=True, valid=True, existing=None, tls_error=False,
+    pin_value=ENCODED_PIN,
     fail_new_reload=False, old_reload_failures=0, reload_error=ssl.SSLError,
 ):
     """Use real discovery and candidate shadow parsing without any external I/O."""
@@ -124,7 +125,7 @@ def install_account_fakes(
     if valid:
         reported["DEV STATUS"] = "00,00,00,00"
     if pin:
-        reported["WBT PIN"] = ENCODED_PIN
+        reported["WBT PIN"] = pin_value
 
     class CredentialMQTT(OfflineMQTT):
         """No TLS or real sockets; verify the exact synthetic pair is present."""
@@ -180,7 +181,7 @@ def install_account_fakes(
         return transport
 
     monkeypatch.setattr(api.mqtt, "Client", create_transport)
-    if not valid:
+    if not valid or (pin and pin_value != ENCODED_PIN):
         # Advance only the API module's validation clock. No real 30s wait.
         clock = SimpleNamespace(now=100.0)
         clock.monotonic = lambda: clock.now
@@ -301,6 +302,60 @@ async def test_missing_shadow_status_rejects_candidate(hass, monkeypatch, tmp_pa
     assert_candidate_stopped(candidate)
     await hass.async_block_till_done()
     assert await hass.async_add_executor_job(candidate_removed, provision.pairs[0])
+
+
+@pytest.mark.parametrize("value", [None, "PRIVATE_INVALID_PIN_REPORT"])
+async def test_invalid_reported_pin_rejects_account_flow(hass, monkeypatch, caplog, tmp_path, value):
+    """An explicit malformed PIN is not the existing absent-PIN policy."""
+    caplog.set_level(logging.DEBUG, logger=api.__name__.rsplit(".", 1)[0])
+    _, _, provision, _, transports = install_account_fakes(monkeypatch, tmp_path, pin_value=value)
+    result = await account_flow(hass)
+    assert result["type"] == FlowResultType.ABORT
+    assert result["reason"] == "unsupported_protocol"
+    assert not hass.config_entries.async_entries(DOMAIN)
+    candidate, = transports
+    assert_candidate_stopped(candidate)
+    await hass.async_block_till_done()
+    assert await hass.async_add_executor_job(candidate_removed, provision.pairs[0])
+    log = "\n".join(record.getMessage() for record in caplog.records
+                    if record.name.startswith(api.__name__.rsplit(".", 1)[0]))
+    assert "Invalid Powertech shadow PIN metadata" in log
+    assert "pin_invalid" in log
+    assert "PRIVATE_INVALID_PIN_REPORT" not in log
+
+
+async def test_reconfigure_rechecks_pin_after_successful_wait(hass, monkeypatch, caplog, tmp_path):
+    """An invalid update after a valid wait must abort rather than skip the PIN."""
+    entry, _, transports = await setup_old_entry(hass, monkeypatch, tmp_path)
+    original_data, original_options = dict(entry.data), dict(entry.options)
+    _, _, provision, _, _ = install_account_fakes(monkeypatch, tmp_path, existing=transports)
+    original_wait = api.PW200Client.wait_for_shadow_capabilities
+
+    def wait_then_invalid_pin(client, timeout):
+        valid, capabilities = original_wait(client, timeout)
+        assert valid and capabilities["pin_verification"]
+        client._on_message(client._mqtt, None, SimpleNamespace(
+            topic=client._topic_shadow_update,
+            payload=json.dumps({"state": {"reported": {
+                "WBT PIN": "PRIVATE_LATE_PIN_REPORT",
+            }}}).encode(),
+        ))
+        return valid, capabilities
+
+    monkeypatch.setattr(api.PW200Client, "wait_for_shadow_capabilities", wait_then_invalid_pin)
+    caplog.set_level(logging.DEBUG, logger=api.__name__.rsplit(".", 1)[0])
+    result = await start_reconfigure(hass, entry)
+    assert result["type"] == FlowResultType.ABORT
+    assert result["reason"] == "unsupported_protocol"
+    await hass.async_block_till_done()
+    await assert_old_entry_unchanged(hass, entry, original_data, original_options, transports[0])
+    assert await hass.async_add_executor_job(candidate_removed, provision.pairs[0])
+    assert len(transports) == 2
+    assert_candidate_stopped(transports[1])
+    log = "\n".join(record.getMessage() for record in caplog.records
+                    if record.name.startswith(api.__name__.rsplit(".", 1)[0]))
+    assert "PRIVATE_LATE_PIN_REPORT" not in log
+    assert SYNTHETIC_PIN not in log and ENCODED_PIN not in log
 
 
 async def test_legacy_entry_keeps_defaults_and_options(hass, monkeypatch):

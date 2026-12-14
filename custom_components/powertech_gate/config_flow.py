@@ -456,19 +456,27 @@ class PowertechPW200ConfigFlow(
 
         try:
             await self.hass.async_add_executor_job(client.start)
-            valid, capabilities = await self.hass.async_add_executor_job(
+            valid, _ = await self.hass.async_add_executor_job(
                 client.wait_for_shadow_capabilities,
                 12.0,
             )
-            _LOGGER.debug(
-                "Powertech candidate validation fingerprint=%s valid=%s capabilities=%s",
-                _device_fingerprint(thing_id),
-                valid,
-                capabilities,
-            )
-            return valid, capabilities, client.decoded_pin
         finally:
             await self.hass.async_add_executor_job(client.stop)
+
+        # Read the final observation after the candidate's MQTT loop stops.
+        # A malformed update after the wait cannot become a successful
+        # no-PIN flow, and a timeout cannot become success.
+        current_valid, capabilities, expected_pin = await self.hass.async_add_executor_job(
+            client.shadow_validation_result
+        )
+        valid = valid and current_valid
+        _LOGGER.debug(
+            "Powertech candidate validation fingerprint=%s valid=%s capabilities=%s",
+            _device_fingerprint(thing_id),
+            valid,
+            capabilities,
+        )
+        return valid, capabilities, expected_pin
 
     async def _async_provision_device(
         self,
