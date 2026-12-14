@@ -62,7 +62,9 @@ async def test_permanent_runtime_error_is_private_and_not_retried(hass, monkeypa
     original_data = dict(entry.data)
     original_options = dict(entry.options)
     timers = observe_setup_retries(hass, monkeypatch, entry)
-    caplog.set_level(logging.WARNING)
+    core_logger = getattr(entry, "logger", logging.getLogger(core_config_entries.__name__))
+    # Core records retry messages at INFO and full tracebacks at DEBUG.
+    caplog.set_level(logging.DEBUG, logger=core_logger.name)
     caplog.clear()
 
     class FailingMQTT(OfflineMQTT):
@@ -91,7 +93,9 @@ async def test_permanent_runtime_error_is_private_and_not_retried(hass, monkeypa
     if stage == "connect":
         assert failed.stopped and failed.disconnected
     assert not timers
+    assert entry.reason == message
     assert message in caplog.text
+    assert any(record.exc_info for record in caplog.records if record.name == core_logger.name)
     assert PRIVATE_DETAIL not in caplog.text
     assert all(not mqtt.publishes and not mqtt.rejected for mqtt in transports)
 
@@ -101,7 +105,9 @@ async def test_temporary_runtime_error_retries_and_recovers_privately(hass, monk
     entry, _, transports = await setup_test_gate(hass, monkeypatch)
     data, options = dict(entry.data), dict(entry.options)
     timers = observe_setup_retries(hass, monkeypatch, entry)
-    caplog.set_level(logging.WARNING)
+    core_logger = getattr(entry, "logger", logging.getLogger(core_config_entries.__name__))
+    # Core records retry messages at INFO and full tracebacks at DEBUG.
+    caplog.set_level(logging.DEBUG, logger=core_logger.name)
     caplog.clear()
 
     class FailingMQTT(OfflineMQTT):
@@ -133,7 +139,9 @@ async def test_temporary_runtime_error_retries_and_recovers_privately(hass, monk
     assert dict(entry.data) == data and dict(entry.options) == options
     timer, = timers
     assert timer.state is ConfigEntryState.SETUP_RETRY and not timer.cancelled
-    assert "Powertech AWS IoT endpoint is temporarily unavailable" in caplog.text
+    assert entry.reason == "Powertech AWS IoT endpoint is temporarily unavailable"
+    assert entry.reason in caplog.text
+    assert any(record.exc_info for record in caplog.records if record.name == core_logger.name)
     if cleanup_fails:
         assert "Could not stop Powertech client after setup failure" in caplog.text
     assert PRIVATE_PATH not in caplog.text and PRIVATE_DETAIL not in caplog.text
