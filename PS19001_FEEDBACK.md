@@ -123,10 +123,22 @@ development build. No new physical movement was initiated for PR preparation.
 
 Synthetic regressions cover contradictory zero-position and non-closed status,
 repeated zero events, reconnect, recovery with CLOSED status and expiry of
-previous closure evidence. Before merge or release, independently validate STOP
-behavior, interrupted and reversed cycles, and the actual ordering of
-zero-position events versus CLOSED status at the end of movement. Non-retained
-messages do not carry a verified sequence or event timestamp; the conservative
-rule cannot prove the physical order of delayed status replies. Also verify entity availability, naming and automation
+previous closure evidence. After a new independent position event, connection
+loss or loss of validated model/UART scope, a successful local read-only status
+request is required before another status can establish current physical state.
+Before that next read, a status reply cannot replace newer position evidence;
+if it contradicts an existing closure confirmation, that confirmation is discarded.
+MQTT messages marked as duplicates cannot establish or refresh closure, and
+duplicate adverse feedback can still revoke it. Replies received while
+disconnected cannot establish physical state. Valid non-duplicate status replies
+may count as polling responses without confirming physical state.
+
+This is a conservative local observation boundary, not request/response
+correlation: the protocol has no verified sequence, event timestamp or echoed
+request ID. An unmarked delayed reply received after a new read may still be
+out of order. Before merge or release, independently validate STOP behavior,
+interrupted and reversed cycles, and the actual ordering of zero-position
+events versus CLOSED status at the end of movement. Also verify entity
+availability, naming and automation
 conditions in a real Home Assistant installation. Offline fixtures and CI are not
 independent physical safety certification.

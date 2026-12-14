@@ -24,6 +24,12 @@ class PhysicalGateClosedTests(unittest.TestCase):
     def status(self, text, value):
         receive(self.client, self.client._topic_cmd_tx, f"ACK STATUS:{text},{value}")
 
+    def request_status(self):
+        self.client._shadow_subscription_status["command_ack"] = True
+        self.assertTrue(self.client.request_fresh_system_status())
+        self.assertEqual(self.client._mqtt.published[-1], (
+            self.client._topic_cmd_rx, "c=READ STATUS;src=test-source", 0))
+
     def test_captured_cycles_report_not_closed_regardless_of_access_mode(self):
         cycles = json.loads((Path(__file__).parent / "legacy_status_cycles.json").read_text())
         for cycle in cycles:
@@ -115,9 +121,10 @@ class PhysicalGateClosedTests(unittest.TestCase):
                     self.assertIsNone(full.extra_state_attributes["physical_gate_closed"])
                     receive(self.client, self.client._topic_position, "40")
                     self.assertTrue(self.entity.is_on)
+                    self.request_status()
                     self.status("PED CLOSED", 0)
                     self.assertFalse(self.entity.is_on)
-                self.assertEqual(self.client._mqtt.published, [])
+                self.assertEqual(len(self.client._mqtt.published), 1)
 
     def test_reconnect_does_not_reuse_previous_access_mode(self):
         self.status("PED OPENED", 98)
@@ -170,10 +177,11 @@ class PhysicalGateClosedTests(unittest.TestCase):
                     self.assertEqual(self.client.state.opening_mode, "unknown")
                     self.assertIsNone(full.is_closed)
                     self.assertIsNone(ped.is_closed)
+                    self.request_status()
                     self.status("PED OPENED", 98)
                     self.assertFalse(full.is_closed)
                     self.assertTrue(ped.is_closed)
-                self.assertEqual(self.client._mqtt.published, [])
+                self.assertEqual(len(self.client._mqtt.published), 1)
 
     def test_fresh_access_mode_is_preserved_during_known_cycle(self):
         with patch.object(api.time, "monotonic", return_value=100):
@@ -184,9 +192,10 @@ class PhysicalGateClosedTests(unittest.TestCase):
             receive(self.client, self.client._topic_position, "10")
             self.assertEqual(self.client.state.opening_mode, "pedestrian")
             self.assertTrue(self.entity.is_on)
+            self.request_status()
             self.status("PED CLOSED", 0)
             self.assertFalse(self.entity.is_on)
-        self.assertEqual(self.client._mqtt.published, [])
+        self.assertEqual(len(self.client._mqtt.published), 1)
 
     def test_bad_retained_and_shadow_updates_cannot_confirm_closure(self):
         self.status("SINGLE STOPPED", 25)
@@ -204,6 +213,7 @@ class PhysicalGateClosedTests(unittest.TestCase):
         receive(self.client, self.client._topic_position, "0")
         self.assertIsNone(self.entity.is_on)
         self.assertIsNone(self.client.physical_gate_closed)
+        self.request_status()
         self.status("PED CLOSED", 0)
         self.assertFalse(self.entity.is_on)
 
@@ -226,13 +236,14 @@ class PhysicalGateClosedTests(unittest.TestCase):
                     self.assertIsNone(ped.is_closed)
                     self.assertIsNone(full.extra_state_attributes["physical_gate_closed"])
                     self.assertEqual(full.extra_state_attributes["physical_gate_state"], "unknown")
+                self.request_status()
                 self.status(status, position)
                 self.assertTrue(self.entity.is_on)
                 self.status("PED CLOSED", 0)
                 self.assertFalse(self.entity.is_on)
                 self.assertTrue(full.is_closed)
                 self.assertTrue(ped.is_closed)
-                self.assertEqual(self.client._mqtt.published, [])
+                self.assertEqual(len(self.client._mqtt.published), 1)
 
     def test_zero_position_without_status_or_after_reconnect_is_unknown(self):
         for reconnect in (False, True):
@@ -245,6 +256,7 @@ class PhysicalGateClosedTests(unittest.TestCase):
                 self.assertIsNone(self.entity.is_on)
                 self.assertIsNone(self.client.physical_gate_closed)
                 self.assertTrue(self.entity.available)
+                self.request_status()
                 self.status("PED CLOSED", 0)
                 self.assertFalse(self.entity.is_on)
 
@@ -260,6 +272,7 @@ class PhysicalGateClosedTests(unittest.TestCase):
             self.assertIsNone(self.entity.is_on)
             receive(self.client, self.client._topic_position, "0")
             self.assertIsNone(self.entity.is_on)
+            self.request_status()
             self.status("PED CLOSED", 0)
             self.assertFalse(self.entity.is_on)
 
@@ -270,8 +283,126 @@ class PhysicalGateClosedTests(unittest.TestCase):
         self.assertTrue(self.entity.is_on)
         receive(self.client, self.client._topic_position, "0")
         self.assertIsNone(self.entity.is_on)
+        self.request_status()
         self.status("PED CLOSED", 0)
         self.assertFalse(self.entity.is_on)
+
+    def test_late_status_before_new_read_does_not_override_new_position(self):
+        self.client._shadow_subscription_status["command_ack"] = True
+        self.assertTrue(self.client.request_fresh_system_status())
+        self.status("PED CLOSING", 20)
+        receive(self.client, self.client._topic_position, "40")
+        before = self.client.state.feedback_updated_at
+        for status in ("PED CLOSING", "PED STOPPED", "PED CLOSED"):
+            self.status(status, 0)
+            self.assertTrue(self.entity.is_on)
+            self.assertEqual(self.client.state.position, 40)
+            self.assertEqual(self.client.state.gate_state, "unknown")
+            self.assertEqual(self.client.state.feedback_updated_at, before)
+        self.assertTrue(self.client.request_fresh_system_status())
+        self.status("PED OPENING", 55)
+        self.assertTrue(self.entity.is_on)
+        self.assertEqual(self.client.state.gate_state, "opening")
+        receive(self.client, self.client._topic_position, "0")
+        self.status("PED CLOSED", 0)
+        self.assertIsNone(self.entity.is_on)
+        self.assertTrue(self.client.request_fresh_system_status())
+        self.status("PED CLOSED", 0)
+        self.assertFalse(self.entity.is_on)
+        self.assertTrue(all(payload == "c=READ STATUS;src=test-source"
+                            for _, payload, _ in self.client._mqtt.published))
+
+    def test_disconnected_late_feedback_cannot_reappear_on_reconnect(self):
+        self.status("PED CLOSED", 0)
+        self.client._on_disconnect(self.client._mqtt, None, None, 0)
+        self.status("PED CLOSED", 0)
+        receive(self.client, self.client._topic_position, "0")
+        self.client._on_connect(
+            self.client._mqtt, None, None, types.SimpleNamespace(is_failure=False))
+        self.assertFalse(self.entity.available)
+        self.assertIsNone(self.entity.is_on)
+        self.status("PED CLOSED", 0)
+        self.assertIsNone(self.entity.is_on)
+        self.client._shadow_subscription_status["command_ack"] = True
+        self.assertTrue(self.client.request_fresh_system_status())
+        self.status("PED CLOSED", 0)
+        self.assertFalse(self.entity.is_on)
+
+    def test_duplicate_closed_reply_never_confirms_or_refreshes(self):
+        self.status("PED OPENING", 20)
+        generation = self.client.system_status_generation
+        self.client._on_message(None, None, types.SimpleNamespace(
+            topic=self.client._topic_cmd_tx, payload=b"ACK STATUS:PED CLOSED,0",
+            retain=False, dup=True))
+        self.assertTrue(self.entity.is_on)
+        self.assertEqual(self.client.system_status_generation, generation)
+        with patch.object(api.time, "monotonic", return_value=100):
+            self.status("PED CLOSED", 0)
+        with patch.object(api.time, "monotonic", return_value=159):
+            self.client._on_message(None, None, types.SimpleNamespace(
+                topic=self.client._topic_cmd_tx, payload=b"ACK STATUS:PED CLOSED,0",
+                retain=False, dup=True))
+            self.client._on_message(None, None, types.SimpleNamespace(
+                topic=self.client._topic_cmd_tx, payload=b"ACK STATUS:CLOSED,0",
+                retain=False, dup=True))
+            self.client._on_message(None, None, types.SimpleNamespace(
+                topic=self.client._topic_position, payload=b"0", retain=False, dup=True))
+            self.assertFalse(self.entity.is_on)
+            self.assertEqual(self.client.state.feedback_updated_at, 100)
+        with patch.object(api.time, "monotonic", return_value=161):
+            self.assertIsNone(self.entity.is_on)
+
+    def test_duplicate_adverse_feedback_revokes_confirmed_closure(self):
+        for topic, payload in ((self.client._topic_cmd_tx, b"ACK STATUS:PED OPENING,10"),
+                               (self.client._topic_position, b"20")):
+            with self.subTest(topic=topic):
+                self.setUp()
+                self.status("PED CLOSED", 0)
+                self.assertFalse(self.entity.is_on)
+                self.client._on_message(None, None, types.SimpleNamespace(
+                    topic=topic, payload=payload, retain=False, dup=True))
+                self.assertIsNone(self.entity.is_on)
+        self.assertEqual(self.client._mqtt.published, [])
+
+    def test_failed_read_cannot_advance_observation_boundary(self):
+        self.status("PED OPENING", 20)
+        receive(self.client, self.client._topic_position, "40")
+        self.client._shadow_subscription_status["command_ack"] = True
+        self.client._mqtt.publish_rc = 1
+        self.assertFalse(self.client.request_fresh_system_status())
+        self.status("PED CLOSED", 0)
+        self.assertTrue(self.entity.is_on)
+        self.assertEqual(self.client.state.position, 40)
+        self.client._mqtt.publish_rc = 0
+        self.request_status()
+        self.status("PED CLOSED", 0)
+        self.assertFalse(self.entity.is_on)
+
+    def test_position_received_during_publish_keeps_boundary_invalid(self):
+        self.client._shadow_subscription_status["command_ack"] = True
+        publish = self.client._mqtt.publish
+
+        def publish_with_position(*args, **kwargs):
+            receive(self.client, self.client._topic_position, "40")
+            return publish(*args, **kwargs)
+
+        with patch.object(self.client._mqtt, "publish", side_effect=publish_with_position):
+            self.request_status()
+        self.status("PED CLOSED", 0)
+        self.assertTrue(self.entity.is_on)
+        self.assertEqual(self.client.state.position, 40)
+        self.request_status()
+        self.status("PED CLOSED", 0)
+        self.assertFalse(self.entity.is_on)
+
+    def test_uncorrelated_adverse_status_revokes_confirmed_closure(self):
+        self.status("PED CLOSED", 0)
+        receive(self.client, self.client._topic_position, "0")
+        self.assertFalse(self.entity.is_on)
+        self.status("PED OPENING", 30)
+        self.assertIsNone(self.entity.is_on)
+        self.assertEqual(self.client.state.gate_state, "unknown")
+        self.assertEqual(self.client._mqtt.published, [])
 
     def test_unsupported_model_or_uart_unavailable(self):
         self.status("PED CLOSED", 0)
@@ -307,13 +438,14 @@ class PhysicalGateClosedTests(unittest.TestCase):
                 self.assertIsNone(ped.is_closed)
                 self.assertIsNone(self.client.state.feedback_updated_at)
 
+                self.request_status()
                 self.status("PED OPENING", 25)
                 self.assertTrue(self.entity.available)
                 self.assertTrue(self.entity.is_on)
                 self.assertEqual(self.client.state.opening_mode, "unknown")
                 self.status("PED CLOSED", 0)
                 self.assertFalse(self.entity.is_on)
-                self.assertEqual(self.client._mqtt.published, [])
+                self.assertEqual(len(self.client._mqtt.published), 1)
 
     def test_discovery_waits_for_validated_metadata_and_adds_only_once(self):
         listeners, removals, entities = [], [], []
