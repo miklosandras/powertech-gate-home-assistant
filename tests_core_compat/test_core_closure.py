@@ -3,11 +3,15 @@
 from tests_core.test_core_closure import (
     test_delayed_status_does_not_replace_newer_position,
     test_invalid_reported_metadata_withdraws_closure_until_new_read,
+    test_invalid_legacy_shadow_status_withdraws_closure,
+    test_invalid_shadow_status_does_not_refresh_independent_closure,
     test_unconfirmed_position_never_confirms_physical_closure,
 )
 
 __all__ = [
     "test_delayed_status_does_not_replace_newer_position",
     "test_invalid_reported_metadata_withdraws_closure_until_new_read",
+    "test_invalid_legacy_shadow_status_withdraws_closure",
+    "test_invalid_shadow_status_does_not_refresh_independent_closure",
     "test_unconfirmed_position_never_confirms_physical_closure",
 ]

@@ -525,6 +525,24 @@ class PhysicalGateClosedTests(unittest.TestCase):
                 self.status("PED CLOSED", 0)
                 self.assertFalse(self.entity.is_on)
 
+    def test_malformed_shadow_does_not_create_or_refresh_physical_closure(self):
+        self.shadow({"DEV INFO": "P190,PS19001,V02", "UART VER": 1})
+        self.shadow({"DEV STATUS": "00,00,100,00"})
+        self.assertIsNone(self.entity.is_on)
+        self.assertIsNone(self.client.state.raw_status)
+        self.assertIsNone(self.client.state.position)
+        with patch.object(api.time, "monotonic", return_value=100):
+            self.status("PED CLOSED", 0)
+        with patch.object(api.time, "monotonic", return_value=159):
+            self.shadow({"DEV STATUS": "PRIVATE_INVALID_STATUS"})
+            self.assertIsNone(self.client.state.raw_status)
+            self.assertFalse(self.entity.is_on)
+            self.assertEqual(self.client.state.feedback_updated_at, 100)
+        with patch.object(api.time, "monotonic", return_value=161):
+            self.shadow({"DEV STATUS": "00,00,00,00"})
+            self.assertIsNone(self.entity.is_on)
+        self.assertEqual(self.client._mqtt.published, [])
+
     def test_metadata_invalidation_during_read_needs_another_read(self):
         self.shadow({"DEV INFO": "P190,PS19001,V02", "UART VER": 1})
         self.status("PED CLOSED", 0)

@@ -88,6 +88,42 @@ class PositionFeedbackTests(unittest.TestCase):
         receive(self.client, topic or self.client._topic_shadow_ok,
                 json.dumps({"state": {"reported": {"DEV STATUS": status}}}))
 
+    def test_invalid_shadow_status_does_not_override_position_event(self):
+        receive(self.client, self.client._topic_position, "55")
+        before = self.client.state.position
+        for value in ("00,00,100,00", "PRIVATE_INVALID_STATUS", None, 0):
+            with self.subTest(value=value):
+                self.shadow(value)
+                self.assertIsNone(self.client.state.raw_status)
+                self.assertFalse(self.client._shadow_capabilities()["dev_status"])
+                self.assertEqual(self.client.state.position, before)
+                self.assertTrue(self.client.state.position_received)
+                self.assertFalse(self.full.is_closed)
+                self.assertFalse(self.pedestrian.is_closed)
+        self.assertEqual(self.client._mqtt.published, [])
+
+    def test_invalid_legacy_status_withdraws_shadow_closure(self):
+        self.client.device_type = "PS20088D"
+        for value in ("00,00,100,00", "00,00,-100,00", "00,00,00",
+                      "00,00,00,00,PRIVATE_INVALID_STATUS", True, None, [], {}):
+            with self.subTest(value=value):
+                self.shadow("00,00,00,00")
+                self.assertTrue(self.full.is_closed)
+                self.assertEqual(self.client.state.position, 0)
+                receive(self.client, self.client._topic_cmd_tx, "ACK PED CLOSE")
+                self.assertTrue(self.pedestrian.is_closed)
+                self.shadow(value)
+                self.assertIsNone(self.client.state.raw_status)
+                self.assertIsNone(self.client.state.position)
+                self.assertEqual(self.client.state.gate_state, api.STATE_UNKNOWN)
+                self.assertIsNone(self.full.is_closed)
+                self.assertIsNone(self.pedestrian.is_closed)
+                self.assertIsNone(self.client.state.last_ack)
+                self.shadow("00,00,00,80")
+                self.assertFalse(self.full.is_closed)
+                self.assertEqual(self.client.state.position, 100)
+        self.assertEqual(self.client._mqtt.published, [])
+
     def test_captured_cycles_close_and_never_hide_nonzero_positions(self):
         fixtures = json.loads((ROOT / "tests/ps19001_cycles.json").read_text())
         for cycle in fixtures:

@@ -88,6 +88,19 @@ def _valid_uart_version(value: object) -> bool:
     return type(value) is int and 0 <= value <= 255
 
 
+def _parse_dev_status(value: object) -> list[int] | None:
+    """Accept comma-separated hexadecimal bytes, including all trailing fields."""
+    if not isinstance(value, str):
+        return None
+    parts = value.split(",")
+    if len(parts) < 4:
+        return None
+    parts = [part.strip(" \t") for part in parts]
+    if not all(re.fullmatch(r"[0-9A-Fa-f]{1,2}", part) for part in parts):
+        return None
+    return [int(part, 16) for part in parts]
+
+
 @dataclass(slots=True)
 class PW200State:
     """Current PW200 state."""
@@ -390,7 +403,8 @@ class PW200Client:
         while time.monotonic() < deadline:
             now = time.monotonic()
             state = self.state
-            if not state.feedback_metadata_invalid and state.device_info and state.raw_status:
+            if (not state.feedback_metadata_invalid and _valid_device_info(state.device_info)
+                    and _parse_dev_status(state.raw_status) is not None):
                 return True, self._shadow_capabilities()
 
             if not self.is_connected:
@@ -496,7 +510,7 @@ class PW200Client:
         """Return only boolean capability indicators for diagnostics."""
         return {
             "dev_info": not self.state.device_info_invalid and _valid_device_info(self.state.device_info),
-            "dev_status": bool(self.state.raw_status),
+            "dev_status": _parse_dev_status(self.state.raw_status) is not None,
             "wbt_version": bool(self.state.wbt_version),
             "uart_version": not self.state.uart_version_invalid and _valid_uart_version(self.state.uart_version),
             "pin_verification": self._decoded_pin is not None,
@@ -1014,7 +1028,11 @@ class PW200Client:
         )
         metadata_invalid = metadata.feedback_metadata_invalid
 
-        raw_status = reported.get("DEV STATUS")
+        status_present = "DEV STATUS" in reported
+        raw_status = reported["DEV STATUS"] if status_present else state.raw_status
+        status_valid = _parse_dev_status(raw_status) is not None
+        if status_present and not status_valid:
+            _LOGGER.warning("Invalid Powertech shadow device status")
         decoded_pin = self.decode_wbt_pin(reported.get("WBT PIN"))
         if decoded_pin is not None:
             self._decoded_pin = decoded_pin
@@ -1022,8 +1040,19 @@ class PW200Client:
         previous_access_mode_feedback = self.uses_access_mode_feedback
         gate_state = self.state.gate_state
         position = self.state.position
+        position_received = state.position_received
+        last_ack = state.last_ack
 
-        if not metadata_invalid and isinstance(raw_status, str):
+        if not metadata_invalid and status_present and not status_valid:
+            # Malformed status cannot confirm a shadow-derived endpoint.
+            # An independent PS19001 observation is not shadow evidence.
+            if not (previous_access_mode_feedback and state.position_received):
+                gate_state = STATE_UNKNOWN
+                if not (self.uses_position_feedback and state.position_received):
+                    position = None
+                    position_received = False
+                    last_ack = None
+        elif not metadata_invalid and status_present and status_valid:
             if not (self.uses_access_mode_feedback and self.state.position_received):
                 gate_state = self.decode_gate_state(raw_status)
 
@@ -1039,15 +1068,13 @@ class PW200Client:
             metadata,
             gate_state=gate_state,
             position=position,
+            position_received=position_received,
             online=_reported_metadata(reported, "Connected", state.online, _reported_bool),
             ip_address=_reported_metadata(reported, "IP", state.ip_address, _reported_text),
             wifi_mac=_reported_metadata(reported, "WiFi MAC", state.wifi_mac, format_mac),
             wbt_version=_reported_metadata(reported, "WBT VER", state.wbt_version, _reported_text),
-            raw_status=(
-                None if metadata_invalid else
-                raw_status if isinstance(raw_status, str) else state.raw_status
-            ),
-            last_ack=None if metadata_invalid else state.last_ack,
+            raw_status=raw_status if not metadata_invalid and status_valid else None,
+            last_ack=None if metadata_invalid else last_ack,
         )
 
         if metadata_invalid:
@@ -1067,18 +1094,11 @@ class PW200Client:
 
     @staticmethod
     def decode_gate_state(
-        status_string: str,
+        status_string: object,
     ) -> str:
         """Decode DEV STATUS using EyeOpen's status logic."""
-        try:
-            values = [
-                int(part, 16)
-                for part in status_string.split(",")
-            ]
-        except ValueError:
-            return STATE_UNKNOWN
-
-        if len(values) < 4:
+        values = _parse_dev_status(status_string)
+        if values is None:
             return STATE_UNKNOWN
 
         b0 = values[0]

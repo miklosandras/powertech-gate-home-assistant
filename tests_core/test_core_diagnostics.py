@@ -51,7 +51,7 @@ async def test_diagnostics_freshness_and_private_logs(hass, monkeypatch, caplog)
             "Connected": True,
             "IP": "192.0.2.42",
             "WiFi MAC": "02:00:00:00:00:AB",
-            "DEV STATUS": "PRIVATE_RAW_STATUS",
+            "DEV STATUS": "00,00,00,00",
             "WBT PIN": ENCODED_PIN,
         }},
     }))
