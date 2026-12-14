@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 import json
 import logging
+import re
 from pathlib import Path
 import ssl
 import threading
@@ -37,6 +38,44 @@ def _mqtt_reason_code(reason: object) -> str:
     """Return only a bounded numeric MQTT reason code or a fixed fallback."""
     value = reason if type(reason) is int else getattr(reason, "value", None)
     return str(value) if type(value) is int and 0 <= value <= 255 else "unknown"
+
+
+def _reported_text(value: object) -> str | None:
+    """Keep nonempty text without guessing a device-specific format."""
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _reported_bool(value: object) -> bool | None:
+    """Do not coerce descriptive text or integers to connection state."""
+    return value if type(value) is bool else None
+
+
+def format_mac(raw: object) -> str | None:
+    """Normalize conventional MAC formats; reject invalid registry identifiers."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not re.fullmatch(
+        r"(?:[0-9A-Fa-f]{12}|(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}"
+        r"|(?:[0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2}|(?:[0-9A-Fa-f]{2} ){5}[0-9A-Fa-f]{2}"
+        r"|(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4})", text,
+    ):
+        return None
+    cleaned = re.sub(r"[:. -]", "", text).upper()
+    if cleaned in ("000000000000", "FFFFFFFFFFFF"):
+        return None
+    return ":".join(cleaned[i:i + 2] for i in range(0, 12, 2))
+
+
+def _reported_metadata(reported: dict, key: str, previous, normalize):
+    """Keep omitted fields; clear explicit invalid values without logging them."""
+    if key not in reported:
+        return previous
+    value = reported[key]
+    normalized = normalize(value)
+    if normalized is None and value is not None:
+        _LOGGER.warning("Invalid Powertech shadow metadata; field=%s", key)
+    return normalized
 
 
 def _valid_device_info(value: object) -> bool:
@@ -1000,22 +1039,10 @@ class PW200Client:
             metadata,
             gate_state=gate_state,
             position=position,
-            online=reported.get(
-                "Connected",
-                self.state.online,
-            ),
-            ip_address=reported.get(
-                "IP",
-                self.state.ip_address,
-            ),
-            wifi_mac=reported.get(
-                "WiFi MAC",
-                self.state.wifi_mac,
-            ),
-            wbt_version=reported.get(
-                "WBT VER",
-                self.state.wbt_version,
-            ),
+            online=_reported_metadata(reported, "Connected", state.online, _reported_bool),
+            ip_address=_reported_metadata(reported, "IP", state.ip_address, _reported_text),
+            wifi_mac=_reported_metadata(reported, "WiFi MAC", state.wifi_mac, format_mac),
+            wbt_version=_reported_metadata(reported, "WBT VER", state.wbt_version, _reported_text),
             raw_status=(
                 None if metadata_invalid else
                 raw_status if isinstance(raw_status, str) else state.raw_status
