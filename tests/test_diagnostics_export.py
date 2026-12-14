@@ -1,0 +1,179 @@
+"""Offline tests of the diagnostic export using the production API state."""
+
+from dataclasses import replace
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import types
+import unittest
+from unittest.mock import patch
+
+from test_position_feedback import api, make_client, receive
+
+ROOT = Path(__file__).resolve().parents[1]
+DOMAIN = "powertech_gate"
+REDACTED = "**REDACTED**"
+
+
+def redact(data, keys):
+    """Stand-in for HA's key-based recursive redaction helper."""
+    if isinstance(data, dict):
+        return {key: REDACTED if key in keys else redact(value, keys)
+                for key, value in data.items()}
+    if isinstance(data, list):
+        return [redact(value, keys) for value in data]
+    return data
+
+
+def load_diagnostics():
+    modules = {name: types.ModuleType(name) for name in (
+        "homeassistant", "homeassistant.components", "homeassistant.components.diagnostics",
+        "homeassistant.config_entries", "homeassistant.core", "powertech_gate.const",
+    )}
+    modules["homeassistant.components.diagnostics"].async_redact_data = redact
+    modules["homeassistant.config_entries"].ConfigEntry = object
+    modules["homeassistant.core"].HomeAssistant = object
+    modules["powertech_gate.const"].DOMAIN = DOMAIN
+    modules["powertech_gate.api"] = api
+    with patch.dict(sys.modules, modules):
+        spec = importlib.util.spec_from_file_location(
+            "powertech_gate.diagnostics",
+            ROOT / "custom_components/powertech_gate/diagnostics.py",
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+
+class DiagnosticsExportTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.diagnostics = load_diagnostics()
+        self.client = make_client()
+        self.client.device_type = "PS19001"
+        self.client.status_feedback_enabled = True
+        self.client._connected.set()
+        self.entry = types.SimpleNamespace(entry_id="entry", data={
+            "device_label": "PRIVATE_LABEL",
+            "thing_id": "PRIVATE_THING",
+            "endpoint": "PRIVATE_ENDPOINT",
+            "source_id": "PRIVATE_SOURCE",
+            "cert_path": "PRIVATE_CERT_PATH",
+            "key_path": "PRIVATE_KEY_PATH",
+            "ca_path": "PRIVATE_CA_PATH",
+            "device_type": "PS19001",
+            "protocol_validated": True,
+        })
+        self.client.device_label = self.entry.data["device_label"]
+        self.client.thing_id = self.entry.data["thing_id"]
+        self.hass = types.SimpleNamespace(data={DOMAIN: {"entry": self.client}})
+        self.client.state.uart_version = 1
+        self.client.state.wbt_version = "V02"
+        self.client.state.device_info = "P190,PS19001,PRIVATE_RAW_INFO"
+        self.client.state.ip_address = "PRIVATE_IP"
+        self.client.state.wifi_mac = "PRIVATE_MAC"
+        self.client.state.raw_status = "PRIVATE_RAW_STATUS"
+
+    async def export(self):
+        state = self.client.state
+        original_entry = dict(self.entry.data)
+        result = await self.diagnostics.async_get_config_entry_diagnostics(
+            self.hass, self.entry,
+        )
+        self.assertIs(self.client.state, state)
+        self.assertEqual(self.entry.data, original_entry)
+        self.assertEqual(self.client._mqtt.published, [])
+        return result
+
+    def status(self):
+        receive(self.client, self.client._topic_cmd_tx, "ACK STATUS:PED CLOSED,0")
+
+    async def test_export_redacts_labels_and_raw_metadata(self):
+        result = await self.export()
+        self.assertNotIn("PRIVATE_", json.dumps(result))
+        self.assertEqual(result["config_entry"]["device_label"], REDACTED)
+        device = result["device"]
+        self.assertEqual(device["name"], REDACTED)
+        self.assertEqual(device["device_info"], REDACTED)
+        self.assertTrue(device["device_info_present"])
+        self.assertEqual(device["model"], "PS19001")
+        self.assertEqual(device["firmware"], "V02")
+        self.assertTrue(device["protocol_validated"])
+        self.assertEqual(result["status_polling"], self.client.status_poller.snapshot())
+
+    async def test_fresh_feedback_is_preserved_and_expired_is_not_current(self):
+        clock = types.SimpleNamespace(monotonic=lambda: 0.0)
+        with patch.object(api, "time", clock):
+            self.status()
+            clock.monotonic = lambda: 60.0
+            current = (await self.export())["device"]
+            self.assertTrue(current["live_feedback_available"])
+            self.assertEqual(current["position"], 0)
+            self.assertEqual(current["status_text"], "PED CLOSED")
+            self.assertEqual(current["opening_mode"], "closed")
+
+            clock.monotonic = lambda: 60.1
+            expired = (await self.export())["device"]
+            self.assertFalse(expired["live_feedback_available"])
+            self.assertIsNone(expired["position"])
+            self.assertIsNone(expired["status_text"])
+            self.assertEqual(expired["opening_mode"], "unknown")
+            self.assertEqual(current["feedback_state"], "fresh")
+            self.assertEqual(expired["feedback_state"], "stale")
+            self.assertEqual(self.client.state.position, 0)
+            self.assertEqual(self.client.state.opening_mode, "closed")
+
+            self.status()
+            restored = (await self.export())["device"]
+            self.assertEqual(restored["feedback_state"], "fresh")
+            self.assertEqual(restored["position"], 0)
+
+    async def test_missing_and_disconnected_feedback_is_unavailable(self):
+        self.client.state.position = 0  # Shadow estimate, not live feedback.
+        initial = (await self.export())["device"]
+        self.assertFalse(initial["live_feedback_available"])
+        self.assertIsNone(initial["position"])
+        self.assertEqual(initial["feedback_state"], "unavailable")
+        self.status()
+        self.client._on_disconnect(None, None, None, 0)
+        disconnected = (await self.export())["device"]
+        self.assertEqual(disconnected["feedback_state"], "unavailable")
+        self.assertFalse(disconnected["mqtt_connected"])
+        self.assertIsNone(disconnected["position"])
+
+    async def test_snapshot_replaced_during_export_is_not_reported_as_fresh(self):
+        clock = types.SimpleNamespace(monotonic=lambda: 0.0)
+        with patch.object(api, "time", clock):
+            self.status()
+            clock.monotonic = lambda: 61.0
+            fresh = replace(self.client.state, position=100, gate_state=api.STATE_OPEN,
+                            status_text="PED OPENED", opening_mode="full",
+                            feedback_updated_at=61.0)
+            original = type(self.client).live_feedback_available
+
+            def update_then_check(client):
+                client.state = fresh
+                return original.fget(client)
+
+            with patch.object(type(self.client), "live_feedback_available",
+                              new=property(update_then_check)):
+                result = await self.diagnostics.async_get_config_entry_diagnostics(
+                    self.hass, self.entry,
+                )
+
+            self.assertEqual(result["device"]["feedback_state"], "unavailable")
+            self.assertFalse(result["device"]["live_feedback_available"])
+            self.assertIsNone(result["device"]["position"])
+            self.assertIs(self.client.state, fresh)
+            self.assertEqual(self.client._mqtt.published, [])
+
+    async def test_unsupported_model_or_uart_preserves_existing_position(self):
+        for model, uart in (("PS20088D", 1), ("PS19001", 2)):
+            with self.subTest(model=model, uart=uart):
+                self.client.state.device_info = f"P190,{model},V02"
+                self.client.state.uart_version = uart
+                self.client.state.position = 42
+                result = (await self.export())["device"]
+                self.assertEqual(result["feedback_state"], "not_applicable")
+                self.assertFalse(result["live_feedback_available"])
+                self.assertEqual(result["position"], 42)

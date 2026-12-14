@@ -23,9 +23,12 @@ TO_REDACT = {
     "pin",
     "private_key",
     "certificate",
+    "device_label",
 }
 
 DEVICE_TO_REDACT = {
+    "name",
+    "device_info",
     "thing_id",
     "ip_address",
     "wifi_mac",
@@ -40,6 +43,22 @@ async def async_get_config_entry_diagnostics(
     """Return privacy-conscious diagnostics for a config entry."""
     client: PW200Client = hass.data[DOMAIN][entry.entry_id]
     state = client.state
+    connected = client.is_connected
+    access_mode_feedback = client.uses_access_mode_feedback
+    # MQTT callbacks may replace the snapshot while diagnostics are collected.
+    live_feedback_available = (
+        access_mode_feedback and connected and client.live_feedback_available
+        and state is client.state
+    )
+    if not access_mode_feedback:
+        feedback_state = "not_applicable"
+    elif live_feedback_available:
+        feedback_state = "fresh"
+    elif not connected or state.feedback_updated_at is None or state is not client.state:
+        feedback_state = "unavailable"
+    else:
+        feedback_state = "stale"
+    hide_feedback = access_mode_feedback and not live_feedback_available
 
     config_entry = async_redact_data(dict(entry.data), TO_REDACT)
 
@@ -55,15 +74,17 @@ async def async_get_config_entry_diagnostics(
             "firmware": state.wbt_version,
             "uart_version": state.uart_version,
             "device_info": state.device_info,
+            "device_info_present": bool(state.device_info),
             "online": state.online,
             "ip_address": state.ip_address,
             "wifi_mac": state.wifi_mac,
-            "position": state.position,
-            "status_text": state.status_text,
-            "opening_mode": state.opening_mode,
-            "live_feedback_available": client.live_feedback_available,
+            "position": None if hide_feedback else state.position,
+            "status_text": None if hide_feedback else state.status_text,
+            "opening_mode": "unknown" if hide_feedback else state.opening_mode,
+            "feedback_state": feedback_state,
+            "live_feedback_available": live_feedback_available,
             "raw_status": state.raw_status,
-            "mqtt_connected": client.is_connected,
+            "mqtt_connected": connected,
             "last_disconnect_reason": client.last_disconnect_reason,
         },
         DEVICE_TO_REDACT,
