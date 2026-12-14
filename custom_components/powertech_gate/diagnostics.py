@@ -64,6 +64,16 @@ def _safe_bool(value: object) -> bool | None:
     return value if type(value) is bool else None
 
 
+def _safe_disconnect_reason(value: object) -> str | None:
+    """Retain the string field without exporting free-form reason text."""
+    if value is None:
+        return None
+    if type(value) is str and re.fullmatch(r"(?:0|[1-9][0-9]{0,2})", value):
+        if int(value) <= 255:
+            return value
+    return "unknown"
+
+
 def _safe_config(data) -> dict:
     """Export only known configuration fields; extensions may contain secrets."""
     config = {key: data[key] for key in TO_REDACT if key in data}
@@ -128,7 +138,7 @@ async def async_get_config_entry_diagnostics(
             "live_feedback_available": live_feedback_available,
             "raw_status": state.raw_status,
             "mqtt_connected": connected,
-            "last_disconnect_reason": client.last_disconnect_reason,
+            "last_disconnect_reason": _safe_disconnect_reason(client.last_disconnect_reason),
         },
         DEVICE_TO_REDACT,
     )

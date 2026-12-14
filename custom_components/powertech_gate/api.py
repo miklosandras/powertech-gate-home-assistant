@@ -33,6 +33,12 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 
+def _mqtt_reason_code(reason: object) -> str:
+    """Return only a bounded numeric MQTT reason code or a fixed fallback."""
+    value = reason if type(reason) is int else getattr(reason, "value", None)
+    return str(value) if type(value) is int and 0 <= value <= 255 else "unknown"
+
+
 @dataclass(slots=True)
 class PW200State:
     """Current PW200 state."""
@@ -187,7 +193,7 @@ class PW200Client:
 
     @property
     def last_disconnect_reason(self) -> str | None:
-        """Return the last MQTT disconnect reason."""
+        """Return the last safe disconnect code, or None before a disconnect."""
         return self._last_disconnect_reason
 
     @property
@@ -597,8 +603,8 @@ class PW200Client:
         properties=None,
     ) -> None:
         _LOGGER.info(
-            "Powertech MQTT connect result: %s",
-            reason_code,
+            "Powertech MQTT connect result: code=%s",
+            _mqtt_reason_code(reason_code),
         )
 
         if reason_code.is_failure:
@@ -704,12 +710,7 @@ class PW200Client:
         reason_code,
         properties=None,
     ) -> None:
-        raw_reason_code = getattr(reason_code, "value", None)
-        if type(raw_reason_code) is not int:
-            try:
-                raw_reason_code = int(reason_code)
-            except (TypeError, ValueError):
-                raw_reason_code = None
+        safe_reason_code = _mqtt_reason_code(reason_code)
 
         with self._shadow_lock:
             self._disconnect_events += 1
@@ -717,14 +718,13 @@ class PW200Client:
 
         _LOGGER.warning(
             "Powertech MQTT disconnected during validation; "
-            "code=%s reason=%s disconnect_count=%d",
-            raw_reason_code,
-            reason_code,
+            "code=%s disconnect_count=%d",
+            safe_reason_code,
             disconnect_count,
         )
         self._connected.clear()
         self._shadow_subscribed.clear()
-        self._last_disconnect_reason = str(reason_code)
+        self._last_disconnect_reason = safe_reason_code
         # Feedback from the previous connection cannot confirm physical
         # closure or an access mode after reconnecting.
         self.state = replace(self.state, online=False)
