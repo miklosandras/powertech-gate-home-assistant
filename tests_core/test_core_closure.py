@@ -271,3 +271,121 @@ async def test_invalid_shadow_status_does_not_refresh_independent_closure(hass, 
         assert client.physical_gate_closed is None
     assert tuple(transport.publishes[:-1]) == published
     assert not transport.rejected
+
+async def test_legacy_ack_attributes_and_uncertainty(hass, monkeypatch, caplog):
+    """Only canonical fresh ACKs may drive the legacy pedestrian fallback."""
+    caplog.set_level(logging.DEBUG, logger=api.__name__)
+    _, client, (transport,) = await setup_test_gate(
+        hass, monkeypatch, {"device_type": "PS20088D"},
+    )
+    await connect(hass, transport)
+    registry = er.async_get(hass)
+    full, pedestrian = (
+        registry.async_get_entity_id("cover", DOMAIN, f"{THING}_gate"),
+        registry.async_get_entity_id("cover", DOMAIN, f"{THING}_pedestrian_gate"),
+    )
+    assert full and pedestrian
+
+    async def shadow(reported, *, retained=False, duplicate=False):
+        message = SimpleNamespace(
+            topic=client._topic_shadow_ok,
+            payload=json.dumps({"state": {"reported": reported}}).encode(),
+            retain=retained, dup=duplicate,
+        )
+        await hass.async_add_executor_job(transport.on_message, transport, None, message)
+        await hass.async_block_till_done()
+
+    async def ack(payload, *, retained=False, duplicate=False):
+        message = SimpleNamespace(
+            topic=client._topic_cmd_tx, payload=payload.encode(),
+            retain=retained, dup=duplicate,
+        )
+        await hass.async_add_executor_job(transport.on_message, transport, None, message)
+        await hass.async_block_till_done()
+
+    def assert_states(full_state, pedestrian_state, last_ack):
+        assert hass.states.get(full).state == full_state
+        assert hass.states.get(pedestrian).state == pedestrian_state
+        for entity_id in (full, pedestrian):
+            attrs = dict(hass.states.get(entity_id).attributes)
+            assert attrs["last_ack"] == last_ack
+            assert "PRIVATE_" not in json.dumps(attrs)
+
+    published = tuple(transport.publishes)
+    await shadow({"DEV INFO": "P200,PS20088D,V02", "DEV STATUS": "00,00,00,00"})
+    await ack("ACK PED OPEN;src=PRIVATE_ACK_SOURCE")
+    assert_states("closed", "open", "ACK PED OPEN")
+    await ack("ACK PED CLOSE_INVALID;src=PRIVATE_ACK_SOURCE")
+    assert_states("closed", "unknown", None)
+    await shadow({"Connected": True})
+    assert_states("closed", "unknown", None)
+    await ack("ACK STOP;src=PRIVATE_ACK_SOURCE")
+    assert_states("closed", "unknown", "ACK STOP")
+    await shadow({"DEV STATUS": "00,00,00,80"})
+    assert_states("open", "open", "ACK STOP")
+
+    for retained, duplicate in ((True, False), (False, True)):
+        await ack("ACK FULL CLOSE;src=PRIVATE_ACK_SOURCE", retained=retained, duplicate=duplicate)
+        assert_states("open", "unknown", None)
+        await shadow({"DEV STATUS": "00,00,00,80"}, retained=retained, duplicate=duplicate)
+        assert_states("open", "unknown", None)
+        await ack("ACK PED CLOSE;src=PRIVATE_ACK_SOURCE")
+        assert_states("open", "closed", "ACK PED CLOSE")
+
+    assert tuple(transport.publishes) == published
+    assert not transport.rejected
+    assert all("PRIVATE_" not in record.getMessage() for record in caplog.records
+               if record.name == api.__name__)
+
+
+async def test_ack_privacy_keeps_independent_closure_boundary(hass, monkeypatch, caplog):
+    """A canonical status ACK does not expose metadata or alter freshness rules."""
+    async def pause_background_poll(self, executor):
+        await asyncio.Future()
+
+    monkeypatch.setattr(api.StatusPoller, "_poll", pause_background_poll)
+    caplog.set_level(logging.DEBUG, logger=api.__name__)
+    _, client, (transport,) = await setup_test_gate(hass, monkeypatch)
+    await connect(hass, transport)
+    await discover_uart(hass, transport)
+    registry = er.async_get(hass)
+    full, pedestrian, physical = (
+        registry.async_get_entity_id("cover", DOMAIN, f"{THING}_gate"),
+        registry.async_get_entity_id("cover", DOMAIN, f"{THING}_pedestrian_gate"),
+        registry.async_get_entity_id("binary_sensor", DOMAIN, f"{THING}_physical_gate_closed"),
+    )
+    assert full and pedestrian and physical
+    assert await hass.async_add_executor_job(client.request_fresh_system_status)
+    await receive(hass, transport, client._topic_cmd_tx,
+                  "ACK STATUS:PED CLOSED,0;src=PRIVATE_ACK_SOURCE")
+    assert hass.states.get(physical).state == "off"
+    stamp = client.state.feedback_updated_at
+    published = tuple(transport.publishes)
+    for entity_id in (full, pedestrian):
+        attrs = dict(hass.states.get(entity_id).attributes)
+        assert attrs["last_ack"] == "ACK STATUS:PED CLOSED,0"
+        assert "PRIVATE_" not in json.dumps(attrs)
+
+    for value in ("ACK FULL CLOSE;src=PRIVATE_ACK_SOURCE", "PRIVATE_UNKNOWN_ACK",
+                  "ACK STATUS:PED CLOSED,101"):
+        await receive(hass, transport, client._topic_cmd_tx, value)
+        assert hass.states.get(physical).state == "off"
+        assert client.state.feedback_updated_at == stamp
+        for entity_id in (full, pedestrian):
+            attrs = dict(hass.states.get(entity_id).attributes)
+            assert "PRIVATE_" not in json.dumps(attrs)
+    assert client.state.last_ack is None
+    # A duplicate adverse status must still revoke existing physical closure.
+    message = SimpleNamespace(
+        topic=client._topic_cmd_tx, payload=b"ACK STATUS:PED OPENING,10;src=PRIVATE_ACK_SOURCE",
+        retain=False, dup=True,
+    )
+    await hass.async_add_executor_job(transport.on_message, transport, None, message)
+    await hass.async_block_till_done()
+    assert hass.states.get(physical).state == "unavailable"
+    assert client.physical_gate_closed is None
+    assert client.state.last_ack is None
+    assert tuple(transport.publishes) == published
+    assert not transport.rejected
+    assert all("PRIVATE_" not in record.getMessage() for record in caplog.records
+               if record.name == api.__name__)

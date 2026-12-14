@@ -294,15 +294,14 @@ class PowertechPW200PedestrianCover(
             # Keep legacy ACK fallback confined to the models that need it.
             last_ack = ""
         else:
-            last_ack = self._client.state.last_ack or ""
+            if self._client.state.legacy_ack_uncertain:
+                return None
+            last_ack = self._client.state.last_ack
 
-        if last_ack.startswith("ACK PED OPEN"):
+        if last_ack == "ACK PED OPEN":
             return False
 
-        if (
-            last_ack.startswith("ACK PED CLOSE")
-            or last_ack.startswith("ACK FULL CLOSE")
-        ):
+        if last_ack in ("ACK PED CLOSE", "ACK FULL CLOSE"):
             return True
 
         state = self._client.state.gate_state

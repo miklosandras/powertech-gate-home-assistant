@@ -179,7 +179,84 @@ class PositionFeedbackTests(unittest.TestCase):
         self.assertFalse(self.pedestrian.is_closed)
         receive(self.client, self.client._topic_position, "0")
         self.assertTrue(self.pedestrian.is_closed)
-        self.assertEqual(self.client.state.last_ack, "ACK PED OPEN;src=PRIVATE")
+        self.assertEqual(self.client.state.last_ack, "ACK PED OPEN")
+
+    def test_ack_attributes_contain_only_canonical_known_values(self):
+        for token in ("ACK PED OPEN", "ACK PED CLOSE", "ACK FULL OPEN",
+                      "ACK FULL CLOSE", "ACK STOP", "ACK STATUS:PED CLOSED,0"):
+            with self.subTest(token=token):
+                receive(self.client, self.client._topic_cmd_tx,
+                        token + ";src=PRIVATE_ACK_METADATA;token=PRIVATE_VALUE")
+                self.assertEqual(self.client.state.last_ack, token)
+                for entity in (self.full, self.pedestrian):
+                    self.assertEqual(entity.extra_state_attributes["last_ack"], token)
+                    self.assertNotIn("PRIVATE_", json.dumps(entity.extra_state_attributes))
+        for token in ("ACK PED CLOSE_INVALID", "ACK FULL CLOSE PRIVATE_VALUE",
+                      "ACK STATUS:PED CLOSED,101", "PRIVATE_UNKNOWN_ACK", ""):
+            with self.subTest(token=token):
+                receive(self.client, self.client._topic_cmd_tx, token)
+                self.assertIsNone(self.client.state.last_ack)
+                for entity in (self.full, self.pedestrian):
+                    self.assertIsNone(entity.extra_state_attributes["last_ack"])
+                    self.assertNotIn("PRIVATE_", json.dumps(entity.extra_state_attributes))
+        self.assertEqual(self.client._mqtt.published, [])
+
+    def test_malformed_legacy_ack_cannot_establish_or_restore_closure(self):
+        self.client.device_type = "PS20088D"
+        self.shadow("00,00,00,80")
+        for value in ("ACK PED CLOSE_INVALID", "ACK FULL CLOSE extra",
+                      "ACK PED CLOSE:unexpected", "ACK PED OPEN_INVALID",
+                      "ACK STATUS:PED CLOSED,101", "PRIVATE_UNKNOWN_ACK"):
+            with self.subTest(value=value):
+                receive(self.client, self.client._topic_cmd_tx, value)
+                self.assertIsNone(self.pedestrian.is_closed)
+                self.assertFalse(self.full.is_closed)
+                self.assertIsNone(self.client.state.last_ack)
+                self.shadow("00,00,00,80")
+                self.assertFalse(self.pedestrian.is_closed)
+
+        # A malformed ACK must not uncover an older closed shadow after an
+        # accepted pedestrian-open acknowledgement.
+        self.shadow("00,00,00,00")
+        receive(self.client, self.client._topic_cmd_tx, "ACK PED OPEN")
+        self.assertFalse(self.pedestrian.is_closed)
+        receive(self.client, self.client._topic_cmd_tx, "PRIVATE_UNKNOWN_ACK")
+        self.assertIsNone(self.pedestrian.is_closed)
+        receive(self.client, self.client._topic_shadow_ok,
+                json.dumps({"state": {"reported": {"Connected": True}}}))
+        self.assertIsNone(self.pedestrian.is_closed)
+        receive(self.client, self.client._topic_cmd_tx, "ACK STOP")
+        self.assertIsNone(self.pedestrian.is_closed)
+        self.shadow("00,00,00,80")
+        self.assertFalse(self.pedestrian.is_closed)
+        receive(self.client, self.client._topic_cmd_tx, "ACK PED CLOSE;src=PRIVATE")
+        self.assertTrue(self.pedestrian.is_closed)
+        self.assertEqual(self.client.state.last_ack, "ACK PED CLOSE")
+        self.assertEqual(self.client._mqtt.published, [])
+
+    def test_retained_and_duplicate_legacy_ack_cannot_confirm_closure(self):
+        self.client.device_type = "PS20088D"
+        self.shadow("00,00,00,80")
+        for retained, duplicate in ((True, False), (False, True)):
+            with self.subTest(retained=retained, duplicate=duplicate):
+                self.client._on_message(None, None, types.SimpleNamespace(
+                    topic=self.client._topic_cmd_tx,
+                    payload=b"ACK FULL CLOSE;src=PRIVATE", retain=retained, dup=duplicate,
+                ))
+                self.assertIsNone(self.client.state.last_ack)
+                self.assertIsNone(self.pedestrian.is_closed)
+                self.assertFalse(self.full.is_closed)
+                self.client._on_message(None, None, types.SimpleNamespace(
+                    topic=self.client._topic_shadow_ok,
+                    payload=json.dumps({"state": {"reported": {"DEV STATUS": "00,00,00,80"}}}).encode(),
+                    retain=retained, dup=duplicate,
+                ))
+                self.assertIsNone(self.pedestrian.is_closed)
+                receive(self.client, self.client._topic_cmd_tx, "ACK PED CLOSE")
+                self.assertTrue(self.pedestrian.is_closed)
+                receive(self.client, self.client._topic_cmd_tx, "ACK PED OPEN")
+                self.assertFalse(self.pedestrian.is_closed)
+        self.assertEqual(self.client._mqtt.published, [])
 
     def test_malformed_out_of_range_and_retained_positions_cannot_close_gate(self):
         receive(self.client, self.client._topic_position, "40")

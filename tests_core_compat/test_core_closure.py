@@ -2,6 +2,8 @@
 
 from tests_core.test_core_closure import (
     test_delayed_status_does_not_replace_newer_position,
+    test_legacy_ack_attributes_and_uncertainty,
+    test_ack_privacy_keeps_independent_closure_boundary,
     test_invalid_reported_metadata_withdraws_closure_until_new_read,
     test_invalid_legacy_shadow_status_withdraws_closure,
     test_invalid_shadow_status_does_not_refresh_independent_closure,
@@ -10,6 +12,8 @@ from tests_core.test_core_closure import (
 
 __all__ = [
     "test_delayed_status_does_not_replace_newer_position",
+    "test_legacy_ack_attributes_and_uncertainty",
+    "test_ack_privacy_keeps_independent_closure_boundary",
     "test_invalid_reported_metadata_withdraws_closure_until_new_read",
     "test_invalid_legacy_shadow_status_withdraws_closure",
     "test_invalid_shadow_status_does_not_refresh_independent_closure",

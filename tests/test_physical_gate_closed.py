@@ -50,6 +50,25 @@ class PhysicalGateClosedTests(unittest.TestCase):
         self.status("PED CLOSED", 0)
         self.assertFalse(self.entity.is_on)
 
+    def test_ack_metadata_never_refreshes_independent_closure(self):
+        full = cover.PowertechPW200Cover(self.client)
+        pedestrian = cover.PowertechPW200PedestrianCover(self.client)
+        with patch.object(api.time, "monotonic", return_value=100):
+            receive(self.client, self.client._topic_cmd_tx,
+                    "ACK STATUS:PED CLOSED,0;src=PRIVATE_ACK_METADATA")
+        self.assertEqual(self.client.state.last_ack, "ACK STATUS:PED CLOSED,0")
+        with patch.object(api.time, "monotonic", return_value=159):
+            for value in ("ACK PED CLOSE", "ACK FULL CLOSE_INVALID", "PRIVATE_UNKNOWN_ACK"):
+                receive(self.client, self.client._topic_cmd_tx, value)
+                self.assertFalse(self.entity.is_on)
+                self.assertEqual(self.client.state.feedback_updated_at, 100)
+                for entity in (full, pedestrian):
+                    self.assertNotIn("PRIVATE_", json.dumps(entity.extra_state_attributes))
+            self.assertIsNone(self.client.state.last_ack)
+        with patch.object(api.time, "monotonic", return_value=161):
+            self.assertIsNone(self.entity.is_on)
+        self.assertEqual(self.client._mqtt.published, [])
+
     def test_no_feedback_or_command_ack_does_not_confirm_closure(self):
         self.assertFalse(self.entity.available)
         self.assertIsNone(self.entity.is_on)
