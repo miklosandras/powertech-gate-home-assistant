@@ -201,3 +201,57 @@ async def test_mqtt_reason_codes_are_private(hass, monkeypatch, caplog):
     assert "code=128 disconnect_count=" in logs
     assert "code=unknown disconnect_count=" in logs
     assert not mqtt.publishes
+
+
+async def test_invalid_shadow_envelopes_and_valid_recovery(hass, monkeypatch, caplog):
+    """Bad envelopes must not update entities or interrupt valid MQTT replies."""
+    caplog.set_level(logging.DEBUG, logger=api.__name__)
+    entry, client, (mqtt,) = await setup_test_gate(hass, monkeypatch)
+    await connect(hass, mqtt)
+    await receive(hass, mqtt, client._topic_shadow_ok, json.dumps({"state": {"reported": {
+        "DEV INFO": "P190,PS19001,V02", "DEV STATUS": "00,00,00,80",
+        "UART VER": 2, "Connected": True, "WBT VER": "P3.6",
+        "WBT PIN": ENCODED_PIN,
+    }}}))
+    # UART 2 deliberately stays outside the active status polling scope.
+    await receive(hass, mqtt, client._topic_position, "55")
+    assert client.state.position == 55
+    assert client.decoded_pin == SYNTHETIC_PIN
+    state = client.state
+    capabilities = client._shadow_capabilities()
+    published = tuple(mqtt.publishes)
+    notifications = []
+    remove = client.add_listener(lambda: notifications.append(True))
+    try:
+        for topic in (client._topic_shadow_ok, client._topic_shadow_update):
+            for payload in (
+                "PRIVATE_INVALID_JSON", "null", "[]", '"PRIVATE_ROOT"',
+                '{"state":null}', '{"state":"PRIVATE_STATE"}',
+                '{"state":{"reported":[]}}', '{"state":{"reported":"PRIVATE_REPORTED"}}',
+                "{}", '{"state":{"desired":{"DEV STATUS":"00,00,00,00"}}}',
+            ):
+                await receive(hass, mqtt, topic, payload)
+                assert client.state is state
+                assert client.decoded_pin == SYNTHETIC_PIN
+                assert client._shadow_capabilities() == capabilities
+                assert notifications == []
+                assert tuple(mqtt.publishes) == published
+            result = await export(hass, entry, client, mqtt)
+            assert result["device"]["position"] == 55
+            assert "PRIVATE_" not in json.dumps(result)
+
+        await receive(hass, mqtt, client._topic_shadow_update,
+                      '{"state":{"reported":{"WBT VER":"P3.7"}}}')
+        assert client.state.position == 55
+        assert client.state.wbt_version == "P3.7"
+        assert notifications == [True]
+        assert tuple(mqtt.publishes) == published
+        assert not mqtt.rejected
+    finally:
+        remove()
+
+    logs = "\n".join(record.getMessage() for record in caplog.records
+                     if record.name == api.__name__)
+    assert "Invalid Powertech shadow JSON" in logs
+    assert "Invalid Powertech shadow structure" in logs
+    assert "PRIVATE_" not in logs
