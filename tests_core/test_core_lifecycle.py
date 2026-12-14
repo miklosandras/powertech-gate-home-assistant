@@ -1,12 +1,11 @@
 """Exercise real HA entity and config-entry lifecycle with fake MQTT only."""
 
 import json
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
-from homeassistant.config_entries import ConfigEntryState
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState, SOURCE_USER
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
-from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.powertech_gate import api
 from custom_components.powertech_gate.const import DOMAIN
@@ -99,7 +98,7 @@ async def test_config_entry_entity_lifecycle(hass: HomeAssistant, monkeypatch):
         return transport
 
     monkeypatch.setattr(api.mqtt, "Client", create_transport)
-    entry = MockConfigEntry(
+    entry = ConfigEntry(
         domain=DOMAIN,
         title="Synthetic gate",
         data={
@@ -112,8 +111,13 @@ async def test_config_entry_entity_lifecycle(hass: HomeAssistant, monkeypatch):
             "pedestrian_supported": True,
         },
         unique_id=THING,
+        version=1,
+        minor_version=1,
+        source=SOURCE_USER,
+        options={},
+        subentries_data=(),
+        discovery_keys=MappingProxyType({}),
     )
-    entry.add_to_hass(hass)
     registry = er.async_get(hass)
 
     def entity_id(platform, suffix):
@@ -122,7 +126,7 @@ async def test_config_entry_entity_lifecycle(hass: HomeAssistant, monkeypatch):
     def assert_states(expected):
         assert [hass.states.get(eid).state for eid in entity_ids] == expected
 
-    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.config_entries.async_add(entry)
     await hass.async_block_till_done()
     assert entry.state is ConfigEntryState.LOADED
     original = hass.data[DOMAIN][entry.entry_id]

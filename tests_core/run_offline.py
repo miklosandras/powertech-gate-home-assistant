@@ -1,5 +1,6 @@
 """Run the real-Core tests with an additional fail-closed network guard."""
 
+from importlib.metadata import version
 import os
 import socket
 import sys
@@ -55,7 +56,18 @@ sys.addaudithook(deny_network)
 
 import pytest
 
-result = pytest.main(["-c", "pytest-core.ini", "-v"])
+# Require the exact Core version requested by the matrix, not a nearby patch.
+if len(sys.argv) > 2:
+    raise SystemExit("Expected at most one Core version")
+expected = sys.argv[1] if len(sys.argv) == 2 else "2026.12.2"
+if expected not in {"2026.3.0", "2026.10.2", "2026.12.2"}:
+    raise SystemExit("Unsupported Core test version")
+installed = version("homeassistant")
+print("Home Assistant Core version:", installed)
+if installed != expected:
+    raise SystemExit(f"Expected Core {expected}, installed {installed}")
+config = "pytest-core.ini" if expected == "2026.12.2" else "pytest-core-compat.ini"
+result = pytest.main(["-c", config, "-v"])
 print("Allowed local ephemeral binds:", len(local_binds))
 print("Blocked network/process attempts:", len(blocked), sorted(set(blocked)))
 sys.exit(int(bool(result or blocked)))
