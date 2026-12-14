@@ -10,6 +10,7 @@ import pytest
 from homeassistant import config_entries as core_config_entries
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import CoreState
+from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady
 
 from custom_components.powertech_gate import api
 from custom_components.powertech_gate.const import DOMAIN
@@ -62,9 +63,10 @@ async def test_permanent_runtime_error_is_private_and_not_retried(hass, monkeypa
     original_data = dict(entry.data)
     original_options = dict(entry.options)
     timers = observe_setup_retries(hass, monkeypatch, entry)
-    core_logger = getattr(entry, "logger", logging.getLogger(core_config_entries.__name__))
-    # Core records retry messages at INFO and full tracebacks at DEBUG.
-    caplog.set_level(logging.DEBUG, logger=core_logger.name)
+    # Core versions use either the config-entry logger or the integration
+    # logger for retry messages (INFO) and full tracebacks (DEBUG).
+    caplog.set_level(logging.DEBUG, logger=core_config_entries.__name__)
+    caplog.set_level(logging.DEBUG, logger="custom_components.powertech_gate")
     caplog.clear()
 
     class FailingMQTT(OfflineMQTT):
@@ -95,7 +97,8 @@ async def test_permanent_runtime_error_is_private_and_not_retried(hass, monkeypa
     assert not timers
     assert entry.reason == message
     assert message in caplog.text
-    assert any(record.exc_info for record in caplog.records if record.name == core_logger.name)
+    assert any(record.exc_info and isinstance(record.exc_info[1], ConfigEntryError)
+               for record in caplog.records)
     assert PRIVATE_DETAIL not in caplog.text
     assert all(not mqtt.publishes and not mqtt.rejected for mqtt in transports)
 
@@ -105,9 +108,10 @@ async def test_temporary_runtime_error_retries_and_recovers_privately(hass, monk
     entry, _, transports = await setup_test_gate(hass, monkeypatch)
     data, options = dict(entry.data), dict(entry.options)
     timers = observe_setup_retries(hass, monkeypatch, entry)
-    core_logger = getattr(entry, "logger", logging.getLogger(core_config_entries.__name__))
-    # Core records retry messages at INFO and full tracebacks at DEBUG.
-    caplog.set_level(logging.DEBUG, logger=core_logger.name)
+    # Core versions use either the config-entry logger or the integration
+    # logger for retry messages (INFO) and full tracebacks (DEBUG).
+    caplog.set_level(logging.DEBUG, logger=core_config_entries.__name__)
+    caplog.set_level(logging.DEBUG, logger="custom_components.powertech_gate")
     caplog.clear()
 
     class FailingMQTT(OfflineMQTT):
@@ -141,7 +145,8 @@ async def test_temporary_runtime_error_retries_and_recovers_privately(hass, monk
     assert timer.state is ConfigEntryState.SETUP_RETRY and not timer.cancelled
     assert entry.reason == "Powertech AWS IoT endpoint is temporarily unavailable"
     assert entry.reason in caplog.text
-    assert any(record.exc_info for record in caplog.records if record.name == core_logger.name)
+    assert any(record.exc_info and isinstance(record.exc_info[1], ConfigEntryNotReady)
+               for record in caplog.records)
     if cleanup_fails:
         assert "Could not stop Powertech client after setup failure" in caplog.text
     assert PRIVATE_PATH not in caplog.text and PRIVATE_DETAIL not in caplog.text
