@@ -95,8 +95,10 @@ Fixtures contain no account, controller or network identifiers.
 
 The diagnostic export redacts configured labels and raw device-info data while
 retaining model, firmware, poll counters and the feedback state (fresh, stale,
-unavailable or not applicable). Stale or unavailable access-mode feedback is
-not presented as a current position or opening mode.
+unavailable or not applicable). Model and firmware values are included only
+when they match a bounded identifier format; unknown configuration fields
+are omitted. Stale or unavailable access-mode feedback is not presented as a
+current position or opening mode.
 
 On a PS19001 with module firmware P3.6 / UART 1, the development build's same
 status and cover logic was tested with paired wireless transmitters:

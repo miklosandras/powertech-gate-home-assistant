@@ -101,6 +101,26 @@ class DiagnosticsExportTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(device["protocol_validated"])
         self.assertEqual(result["status_polling"], self.client.status_poller.snapshot())
 
+    async def test_export_omits_unknown_config_and_unvalidated_metadata(self):
+        self.entry.data.update({
+            "opaque_extension": "PRIVATE_EXTENSION",
+            "device_type": "PRIVATE_CONFIG_MODEL",
+            "setup_method": "PRIVATE_METHOD",
+            "pin_verified": "PRIVATE_FLAG",
+        })
+        self.client.state.device_info = "P190,PRIVATE_MODEL"
+        self.client.state.wbt_version = "PRIVATE_FIRMWARE"
+        self.client.state.uart_version = "PRIVATE_UART"
+        self.client.state.online = "PRIVATE_ONLINE"
+        result = await self.export()
+        self.assertNotIn("PRIVATE_", json.dumps(result))
+        config = result["config_entry"]
+        self.assertNotIn("opaque_extension", config)
+        for field in ("device_type", "setup_method", "pin_verified"):
+            self.assertIsNone(config[field])
+        for field in ("model", "firmware", "uart_version", "online", "pin_verified"):
+            self.assertIsNone(result["device"][field])
+
     async def test_fresh_feedback_is_preserved_and_expired_is_not_current(self):
         clock = types.SimpleNamespace(monotonic=lambda: 0.0)
         with patch.object(api, "time", clock):

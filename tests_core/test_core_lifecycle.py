@@ -88,8 +88,8 @@ async def discover_uart(hass, mqtt):
     )
 
 
-async def test_config_entry_entity_lifecycle(hass: HomeAssistant, monkeypatch):
-    """Check late discovery, fresh state, disconnect, reload and unload."""
+async def setup_test_gate(hass: HomeAssistant, monkeypatch, extra_data=None):
+    """Load an actual config entry using only the guarded fake transport."""
     transports = []
 
     def create_transport(*args, **kwargs):
@@ -109,6 +109,7 @@ async def test_config_entry_entity_lifecycle(hass: HomeAssistant, monkeypatch):
             "key_path": "synthetic-key.pem",
             "device_type": "PS19001",
             "pedestrian_supported": True,
+            **(extra_data or {}),
         },
         unique_id=THING,
         version=1,
@@ -118,6 +119,18 @@ async def test_config_entry_entity_lifecycle(hass: HomeAssistant, monkeypatch):
         subentries_data=(),
         discovery_keys=MappingProxyType({}),
     )
+    await hass.config_entries.async_add(entry)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
+    first, = transports
+    assert first.started
+    return entry, hass.data[DOMAIN][entry.entry_id], transports
+
+
+async def test_config_entry_entity_lifecycle(hass: HomeAssistant, monkeypatch):
+    """Check late discovery, fresh state, disconnect, reload and unload."""
+    entry, original, transports = await setup_test_gate(hass, monkeypatch)
+    first, = transports
     registry = er.async_get(hass)
 
     def entity_id(platform, suffix):
@@ -126,12 +139,6 @@ async def test_config_entry_entity_lifecycle(hass: HomeAssistant, monkeypatch):
     def assert_states(expected):
         assert [hass.states.get(eid).state for eid in entity_ids] == expected
 
-    await hass.config_entries.async_add(entry)
-    await hass.async_block_till_done()
-    assert entry.state is ConfigEntryState.LOADED
-    original = hass.data[DOMAIN][entry.entry_id]
-    first, = transports
-    assert first.started
     assert entity_id("binary_sensor", "physical_gate_closed") is None
 
     await connect(hass, first)

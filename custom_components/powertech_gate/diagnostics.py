@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -36,6 +38,46 @@ DEVICE_TO_REDACT = {
 }
 
 
+BOOLEAN_FIELDS = (
+    "pedestrian_supported",
+    "experimental_model",
+    "protocol_validated",
+    "pin_verified",
+)
+
+
+def _safe_model(value: object) -> str | None:
+    """Keep model-shaped identifiers, not arbitrary device metadata."""
+    if isinstance(value, str) and re.fullmatch(r"(?:PS[0-9]{5}[A-Z]{0,2}|WBT[0-9]{2})", value):
+        return value
+    return None
+
+
+def _safe_firmware(value: object) -> str | None:
+    """Keep short, version-shaped identifiers only."""
+    if isinstance(value, str) and re.fullmatch(r"[VP]?[0-9]{1,3}(?:\.[0-9]{1,3}){0,3}", value):
+        return value
+    return None
+
+
+def _safe_bool(value: object) -> bool | None:
+    return value if type(value) is bool else None
+
+
+def _safe_config(data) -> dict:
+    """Export only known configuration fields; extensions may contain secrets."""
+    config = {key: data[key] for key in TO_REDACT if key in data}
+    for key in BOOLEAN_FIELDS:
+        if key in data:
+            config[key] = _safe_bool(data[key])
+    if "device_type" in data:
+        config["device_type"] = _safe_model(data["device_type"])
+    if "setup_method" in data:
+        method = data["setup_method"]
+        config["setup_method"] = method if method in ("manual", "account") else None
+    return async_redact_data(config, TO_REDACT)
+
+
 async def async_get_config_entry_diagnostics(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -60,22 +102,23 @@ async def async_get_config_entry_diagnostics(
         feedback_state = "stale"
     hide_feedback = access_mode_feedback and not live_feedback_available
 
-    config_entry = async_redact_data(dict(entry.data), TO_REDACT)
+    config_entry = _safe_config(entry.data)
 
     device = async_redact_data(
         {
             "name": client.display_name,
-            "model": client.display_model,
-            "pedestrian_supported": entry.data.get("pedestrian_supported"),
-            "experimental_model": entry.data.get("experimental_model"),
-            "protocol_validated": entry.data.get("protocol_validated"),
-            "pin_verified": entry.data.get("pin_verified"),
+            "model": _safe_model(client.display_model),
+            "pedestrian_supported": _safe_bool(entry.data.get("pedestrian_supported")),
+            "experimental_model": _safe_bool(entry.data.get("experimental_model")),
+            "protocol_validated": _safe_bool(entry.data.get("protocol_validated")),
+            "pin_verified": _safe_bool(entry.data.get("pin_verified")),
             "thing_id": client.thing_id,
-            "firmware": state.wbt_version,
-            "uart_version": state.uart_version,
+            "firmware": _safe_firmware(state.wbt_version),
+            "uart_version": (state.uart_version if type(state.uart_version) is int
+                             and 0 <= state.uart_version <= 255 else None),
             "device_info": state.device_info,
             "device_info_present": bool(state.device_info),
-            "online": state.online,
+            "online": _safe_bool(state.online),
             "ip_address": state.ip_address,
             "wifi_mac": state.wifi_mac,
             "position": None if hide_feedback else state.position,

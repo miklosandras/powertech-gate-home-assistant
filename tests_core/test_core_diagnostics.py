@@ -1,0 +1,139 @@
+"""Check the real Core redaction helper and integration logs with fake MQTT."""
+
+import json
+import logging
+from types import SimpleNamespace
+
+from custom_components.powertech_gate import api
+from custom_components.powertech_gate.diagnostics import async_get_config_entry_diagnostics
+from tests_core.test_core_lifecycle import ENDPOINT, SOURCE, THING, connect, receive, setup_test_gate
+
+REDACTED = "**REDACTED**"
+SYNTHETIC_PIN = "987654"
+ENCODED_PIN = ",".join(
+    f"{(-ord(char) - 2 * (index % 2)) % 256:02x}"
+    for index, char in enumerate(SYNTHETIC_PIN)
+)
+
+
+async def export(hass, entry, client, mqtt):
+    """Export a JSON-serializable snapshot without changing state or publishing."""
+    state = client.state
+    original_data = dict(entry.data)
+    publishes = tuple(mqtt.publishes)
+    result = await async_get_config_entry_diagnostics(hass, entry)
+    assert client.state is state
+    assert dict(entry.data) == original_data
+    assert tuple(mqtt.publishes) == publishes
+    assert result["status_polling"] == client.status_poller.snapshot()
+    assert not mqtt.rejected
+    json.dumps(result)
+    return result
+
+
+async def test_diagnostics_freshness_and_private_logs(hass, monkeypatch, caplog):
+    """Fresh/stale/unavailable exports and malformed replies must be private."""
+    caplog.set_level(logging.DEBUG, logger=api.__name__.rsplit(".", 1)[0])
+    entry, client, (mqtt,) = await setup_test_gate(hass, monkeypatch, {
+        "device_label": "PRIVATE_LABEL",
+        "setup_method": "manual",
+        "pin_verified": True,
+    })
+    await connect(hass, mqtt)
+    await receive(hass, mqtt, client._topic_shadow_ok, json.dumps({
+        "state": {"reported": {
+            "DEV INFO": "P190,PS19001,PRIVATE_RAW_INFO",
+            "WBT VER": "P3.6",
+            "UART VER": 1,
+            "Connected": True,
+            "IP": "192.0.2.42",
+            "WiFi MAC": "02:00:00:00:00:AB",
+            "DEV STATUS": "PRIVATE_RAW_STATUS",
+            "WBT PIN": ENCODED_PIN,
+        }},
+    }))
+    assert client.decoded_pin == SYNTHETIC_PIN
+    initial = (await export(hass, entry, client, mqtt))["device"]
+    assert initial["feedback_state"] == "unavailable"
+    assert initial["position"] is None
+
+    await receive(hass, mqtt, client._topic_cmd_tx, "ACK STATUS:PED CLOSED,0")
+    stamp = client.state.feedback_updated_at
+    assert stamp is not None
+    with monkeypatch.context() as clock:
+        clock.setattr(api, "time", SimpleNamespace(monotonic=lambda: stamp + api.FEEDBACK_MAX_AGE))
+        result = await export(hass, entry, client, mqtt)
+        device = result["device"]
+        assert device["feedback_state"] == "fresh"
+        assert device["position"] == 0
+        assert device["status_text"] == "PED CLOSED"
+        assert device["opening_mode"] == "closed"
+        assert device["model"] == "PS19001"
+        assert device["firmware"] == "P3.6"
+        assert device["uart_version"] == 1
+        assert device["online"] is True
+        assert result["config_entry"]["setup_method"] == "manual"
+        assert device["pin_verified"] is True
+        for key in ("name", "device_info", "thing_id", "ip_address", "wifi_mac", "raw_status"):
+            assert device[key] == REDACTED
+        for key in ("endpoint", "thing_id", "source_id", "cert_path", "key_path", "device_label"):
+            assert result["config_entry"][key] == REDACTED
+        clock.setattr(api, "time", SimpleNamespace(
+            monotonic=lambda: stamp + api.FEEDBACK_MAX_AGE + 0.1))
+        stale = (await export(hass, entry, client, mqtt))["device"]
+        assert stale["feedback_state"] == "stale"
+        assert stale["position"] is None
+        assert stale["status_text"] is None
+        assert stale["opening_mode"] == "unknown"
+        assert client.state.position == 0
+
+    await receive(hass, mqtt, client._topic_shadow_ok, "PRIVATE_INVALID_JSON")
+    await receive(hass, mqtt, client._topic_shadow_err, json.dumps({
+        "code": 403, "message": "PRIVATE_REJECTION",
+    }))
+    await receive(hass, mqtt, client._topic_position, "PRIVATE_INVALID_POSITION")
+    await receive(hass, mqtt, client._topic_cmd_tx, "PRIVATE_ACK")
+    await hass.async_add_executor_job(mqtt.on_disconnect, mqtt, None, None, 0)
+    await hass.async_block_till_done()
+    disconnected = await export(hass, entry, client, mqtt)
+    assert disconnected["device"]["feedback_state"] == "unavailable"
+    assert disconnected["device"]["position"] is None
+    assert disconnected["device"]["mqtt_connected"] is False
+
+    logs = "\n".join(record.getMessage() for record in caplog.records
+                     if record.name.startswith(api.__name__.rsplit(".", 1)[0]))
+    for warning in ("Invalid Powertech shadow JSON", "Powertech shadow request rejected; code=403",
+                    "Invalid Powertech position payload"):
+        assert warning in logs
+    combined = logs + json.dumps(result) + json.dumps(disconnected)
+    for value in ("PRIVATE_", THING, ENDPOINT, SOURCE, "synthetic-cert.pem",
+                  "synthetic-key.pem", "192.0.2.42", "02:00:00:00:00:AB",
+                  SYNTHETIC_PIN, ENCODED_PIN):
+        assert value not in combined
+
+
+async def test_diagnostics_unvalidated_metadata(hass, monkeypatch):
+    """Unrecognized config fields and arbitrary metadata must not be exported."""
+    entry, client, (mqtt,) = await setup_test_gate(hass, monkeypatch, {
+        "device_type": "PRIVATE_CONFIG_MODEL",
+        "opaque_extension": "PRIVATE_EXTENSION",
+        "setup_method": "PRIVATE_METHOD",
+        "pin_verified": "PRIVATE_FLAG",
+    })
+    await connect(hass, mqtt)
+    await receive(hass, mqtt, client._topic_shadow_ok, json.dumps({
+        "state": {"reported": {
+            "DEV INFO": "P190,PRIVATE_MODEL",
+            "WBT VER": "PRIVATE_FIRMWARE",
+            "UART VER": "PRIVATE_UART",
+            "Connected": "PRIVATE_ONLINE",
+        }},
+    }))
+    result = await export(hass, entry, client, mqtt)
+    assert "PRIVATE_" not in json.dumps(result)
+    config = result["config_entry"]
+    assert "opaque_extension" not in config
+    for key in ("device_type", "setup_method", "pin_verified"):
+        assert config[key] is None
+    for key in ("model", "firmware", "uart_version", "online", "pin_verified"):
+        assert result["device"][key] is None
