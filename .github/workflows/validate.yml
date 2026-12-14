@@ -60,4 +60,7 @@ jobs:
       - name: Install pinned test dependencies
         run: python -m pip install "pytest-homeassistant==2026.12.2" "paho-mqtt==2.1.0"
       - name: Test config entry and entities without network access
-        run: python tests_core/run_offline.py
+        # Install dependencies above, then remove network access for the entire
+        # test process (including native extensions and allowed local queries).
+        run: |
+          sudo unshare --net --setgid "$(id -g)" --setuid "$(id -u)" -- "$(command -v python)" tests_core/run_offline.py
