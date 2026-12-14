@@ -456,6 +456,15 @@ class PW200Client:
             return self.state.gate_state == STATE_CLOSED
         return self.state.position == 0 if self.state.position_received else None
 
+    def _invalidate_live_feedback(self) -> None:
+        """Discard physical observations when their validated scope is lost."""
+        self.state = replace(
+            self.state, gate_state=STATE_UNKNOWN, position=None,
+            position_received=False, status_received=False, status_text=None,
+            opening_mode="unknown", feedback_updated_at=None,
+            pedestrian_open_pending=False,
+        )
+
     def _apply_live_status(self, parsed: dict) -> None:
         """Apply verified legacy feedback without treating PED as a mode."""
         text, position = parsed["status"], parsed["status_position"]
@@ -699,15 +708,9 @@ class PW200Client:
         self._last_disconnect_reason = str(reason_code)
         # Feedback from the previous connection cannot confirm physical
         # closure or an access mode after reconnecting.
+        self.state = replace(self.state, online=False)
         if self.state.feedback_updated_at is not None:
-            self.state = replace(
-                self.state, online=False, gate_state=STATE_UNKNOWN,
-                position=None, position_received=False, status_received=False,
-                status_text=None, opening_mode="unknown",
-                feedback_updated_at=None, pedestrian_open_pending=False,
-            )
-        else:
-            self.state = replace(self.state, online=False)
+            self._invalidate_live_feedback()
         self._notify()
 
     def _on_message(
@@ -907,6 +910,10 @@ class PW200Client:
             last_ack=self.state.last_ack,
         )
 
+        # A model or UART metadata change can leave the validated feedback
+        # scope without an MQTT disconnect. Never revive its cached evidence.
+        if self.state.feedback_updated_at is not None and not self.uses_access_mode_feedback:
+            self._invalidate_live_feedback()
         self._notify()
 
     @staticmethod

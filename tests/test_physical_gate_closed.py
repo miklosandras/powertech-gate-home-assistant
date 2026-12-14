@@ -210,6 +210,39 @@ class PhysicalGateClosedTests(unittest.TestCase):
         self.client.device_type = "PS20088D"
         self.assertFalse(self.entity.available)
 
+    def test_metadata_scope_change_invalidates_previous_physical_feedback(self):
+        for unsupported in ({"UART VER": 2}, {"DEV INFO": "P190,PS20088D,V02"}):
+            with self.subTest(unsupported=unsupported):
+                self.setUp()
+                full = cover.PowertechPW200Cover(self.client)
+                ped = cover.PowertechPW200PedestrianCover(self.client)
+                def shadow(reported):
+                    receive(self.client, self.client._topic_shadow_ok,
+                            json.dumps({"state": {"reported": reported}}))
+
+                self.status("PED CLOSED", 0)
+                self.assertFalse(self.entity.is_on)
+                shadow(unsupported)
+                self.assertFalse(self.entity.available)
+                # Neither status replies nor position events in the unsupported
+                # scope can confirm closure when the supported scope returns.
+                self.status("PED CLOSED", 0)
+                receive(self.client, self.client._topic_position, "0")
+                shadow({"UART VER": 1, "DEV INFO": "P190,PS19001,V02"})
+                self.assertFalse(self.entity.available)
+                self.assertIsNone(self.entity.is_on)
+                self.assertIsNone(full.is_closed)
+                self.assertIsNone(ped.is_closed)
+                self.assertIsNone(self.client.state.feedback_updated_at)
+
+                self.status("PED OPENING", 25)
+                self.assertTrue(self.entity.available)
+                self.assertTrue(self.entity.is_on)
+                self.assertEqual(self.client.state.opening_mode, "unknown")
+                self.status("PED CLOSED", 0)
+                self.assertFalse(self.entity.is_on)
+                self.assertEqual(self.client._mqtt.published, [])
+
     def test_discovery_waits_for_validated_metadata_and_adds_only_once(self):
         listeners, removals, entities = [], [], []
         self.client.add_listener = lambda listener: (listeners.append(listener) or (lambda: listeners.remove(listener)))

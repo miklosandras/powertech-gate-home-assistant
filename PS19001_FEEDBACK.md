@@ -18,9 +18,14 @@ window. A request waits at most 8 seconds before backing off to 20, 40, then
 60 seconds. There is at most one request awaiting a reply. The poller sends
 only `READ STATUS`; movement commands and controller settings are unchanged.
 
-Feedback older than 60 seconds makes the covers and travel sensor unavailable
-on the next update. Retained or malformed replies are not fresh evidence.
+Feedback older than 60 seconds makes the covers, travel sensor and whole-gateway
+binary sensor unavailable. An entry-owned expiry timer notifies listeners just
+after the freshness boundary, independently of poll backoff (subject to event
+loop scheduling). Retained or malformed replies are not fresh evidence.
 Shadows continue updating metadata but cannot overwrite observed live state.
+A disconnect or loss of validated model/UART scope invalidates cached physical
+feedback; returning to the supported scope requires a fresh observation. After
+expiry, ambiguous observations cannot reuse the previous access mode.
 An independent position event clears old direction; position zero closes both
 modes. Command acknowledgements alone do not establish physical closure.
 
@@ -72,17 +77,26 @@ be enabled in the entity registry when needed; existing user preferences are
 preserved. The controller position sensor remains enabled by default.
 
 The diagnostic position sensor reports that raw travel value, not a normalized
-per-leaf percentage. Entity IDs of existing covers are preserved. The separate
-model-support PR #7 adds automatic pedestrian-capability recognition for
-PS19001; this change does not duplicate its model-list modification.
+per-leaf percentage. Entity IDs of existing covers are preserved. The combined branch includes the
+model-support change from PR #7, recognizing
+PS19001 as pedestrian-capable in account discovery. Existing entries with a
+stored pedestrian-supported value of false do not automatically gain a new
+cover. Use the normal validated reconfiguration flow if needed; no entry
+migration or bypass of protocol/PIN validation is introduced.
 
 ## Validation
 
 Offline tests replay sanitized physical-button full and pedestrian cycles
 through production API and cover code, interleaving stale shadows. They also
 cover invalid/retained feedback, endpoint tolerance, freshness, model isolation,
-request gating, timeout backoff, cancellation and background task ownership.
+request gating, timeout backoff, cancellation, background task ownership,
+model/UART scope transitions, diagnostic redaction and stale export handling.
 Fixtures contain no account, controller or network identifiers.
+
+The diagnostic export redacts configured labels and raw device-info data while
+retaining model, firmware, poll counters and the feedback state (fresh, stale,
+unavailable or not applicable). Stale or unavailable access-mode feedback is
+not presented as a current position or opening mode.
 
 On a PS19001 with module firmware P3.6 / UART 1, the development build's same
 status and cover logic was tested with paired wireless transmitters:
@@ -96,3 +110,9 @@ status and cover logic was tested with paired wireless transmitters:
 The clean PR removes experimental capture services and alternative protocol
 probes. Its offline tests are separate from the physical testing of the prior
 development build. No new physical movement was initiated for PR preparation.
+
+Before merge or release, independently validate STOP behavior, interrupted and
+reversed cycles, and the ordering of zero-position events versus CLOSED status
+at the end of movement. Also verify entity availability, naming and automation
+conditions in a real Home Assistant installation. Offline fixtures and CI are not
+independent physical safety certification.
