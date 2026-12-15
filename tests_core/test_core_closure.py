@@ -446,3 +446,80 @@ async def test_legacy_reconnect_requires_new_feedback(hass, monkeypatch):
     assert_states(["closed", "closed", "0"])
     assert not transport.rejected
     assert all(topic.endswith("/shadow/get") for topic, _ in transport.publishes)
+
+
+@pytest.mark.parametrize("model", ["PS20088D", "PS19001"])
+async def test_invalid_position_never_establishes_legacy_endpoint(hass, monkeypatch, caplog, model):
+    """Malformed decimal travel cannot become an endpoint or replace valid feedback."""
+    caplog.set_level(logging.DEBUG, logger=api.__name__)
+    _, client, (transport,) = await setup_test_gate(hass, monkeypatch, {"device_type": model})
+    await connect(hass, transport)
+    await receive(hass, transport, client._topic_shadow_ok,
+                  json.dumps({"state": {"reported": {"UART VER": 2}}}))
+    registry = er.async_get(hass)
+    ids = (
+        registry.async_get_entity_id("cover", DOMAIN, f"{THING}_gate"),
+        registry.async_get_entity_id("cover", DOMAIN, f"{THING}_pedestrian_gate"),
+        registry.async_get_entity_id("sensor", DOMAIN, f"{THING}_position"),
+    )
+    assert all(ids)
+
+    def assert_states(expected):
+        assert [hass.states.get(entity_id).state for entity_id in ids] == expected
+
+    invalid = ("-1", "101", "+0", "-0", "0_0", "０", "0%%", "%0", "0000",
+               "0 %", "1%0", "PRIVATE_POSITION_PAYLOAD")
+    for payload in invalid:
+        await receive(hass, transport, client._topic_position, payload)
+        assert_states(["unknown", "unknown", "unknown"])
+        assert client.state.position is None
+        assert not client.state.position_received
+    await receive(hass, transport, client._topic_position, "40%")
+    assert_states(["open", "open", "40"])
+    before = client.state
+    for payload in invalid:
+        await receive(hass, transport, client._topic_position, payload)
+        assert_states(["open", "open", "40"])
+        assert client.state == before
+    await receive(hass, transport, client._topic_position, " 0% ")
+    assert_states(["closed", "closed", "0"])
+    await receive(hass, transport, client._topic_position, "100")
+    assert_states(["open", "open", "100"])
+    assert "PRIVATE_" not in "\n".join(record.getMessage() for record in caplog.records
+                                    if record.name == api.__name__)
+    assert not transport.rejected
+    assert all(topic.endswith("/shadow/get") for topic, _ in transport.publishes)
+
+
+async def test_invalid_position_cannot_advance_physical_observation_boundary(hass, monkeypatch):
+    """Strict feedback keeps the last valid read boundary and never trusts malformed zero."""
+    _, client, (transport,) = await setup_test_gate(hass, monkeypatch)
+    await connect(hass, transport)
+    await discover_uart(hass, transport)
+    registry = er.async_get(hass)
+    ids = (
+        registry.async_get_entity_id("cover", DOMAIN, f"{THING}_gate"),
+        registry.async_get_entity_id("cover", DOMAIN, f"{THING}_pedestrian_gate"),
+        registry.async_get_entity_id("binary_sensor", DOMAIN, f"{THING}_physical_gate_closed"),
+        registry.async_get_entity_id("sensor", DOMAIN, f"{THING}_position"),
+    )
+    assert all(ids)
+
+    def assert_states(expected):
+        assert [hass.states.get(entity_id).state for entity_id in ids] == expected
+
+    await receive(hass, transport, client._topic_position, "40")
+    assert_states(["unknown", "unknown", "on", "40"])
+    before = client.state
+    generation = client._live_position_generation
+    for payload in ("-1", "101", "+0", "-0", "0_0", "００", "0000", "0%%", "0 %"):
+        await receive(hass, transport, client._topic_position, payload)
+        assert_states(["unknown", "unknown", "on", "40"])
+        assert client.state == before
+        assert client._live_position_generation == generation
+    await receive(hass, transport, client._topic_position, "0%")
+    assert_states(["unknown", "unknown", "unknown", "0"])
+    assert await hass.async_add_executor_job(client.request_fresh_system_status)
+    await receive(hass, transport, client._topic_cmd_tx, "ACK STATUS:PED CLOSED,0")
+    assert_states(["closed", "closed", "off", "0"])
+    assert not transport.rejected
