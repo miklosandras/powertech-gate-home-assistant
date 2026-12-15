@@ -823,6 +823,122 @@ async def test_cancelled_reconfiguration_request_finishes_rollback(hass, monkeyp
         manager.flow.async_abort(result["flow_id"])
 
 
+
+@pytest.mark.parametrize("cancel_during_rollback", [False, True])
+async def test_cancelled_reconfiguration_keeps_exclusive_activation(
+    hass, monkeypatch, tmp_path, cancel_during_rollback,
+):
+    """UI cancellation or flow removal must not release an in-flight transaction."""
+    entry, _, transports = await setup_old_entry(hass, monkeypatch, tmp_path)
+    old_data, options = dict(entry.data), dict(entry.options)
+    old_pair = (old_data["cert_path"], old_data["key_path"])
+    login, _, provision, _, _ = install_account_fakes(
+        monkeypatch, tmp_path, existing=transports, fail_new_reload=True,
+    )
+    result = await start_reconfigure(hass, entry)
+    assert result["step_id"] == "pin"
+    first_pair, = provision.pairs
+    activation_ready, activation_proceed = asyncio.Event(), asyncio.Event()
+    recovery_ready, recovery_proceed = asyncio.Event(), asyncio.Event()
+    manager = hass.config_entries
+    original_reload = manager.async_reload
+    reloads = []
+
+    async def paused_reload(entry_id):
+        reloads.append(entry_id)
+        if len(reloads) == 1:
+            activation_ready.set()
+            await activation_proceed.wait()
+        elif len(reloads) == 2:
+            recovery_ready.set()
+            await recovery_proceed.wait()
+        return await original_reload(entry_id)
+
+    monkeypatch.setattr(manager, "async_reload", paused_reload)
+    task = asyncio.create_task(manager.flow.async_configure(
+        result["flow_id"], {"pin": SYNTHETIC_PIN},
+    ))
+
+    async def cancel_ui():
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        # Some Core versions retain the cancelled flow until explicitly removed.
+        if any(flow["flow_id"] == result["flow_id"] for flow in manager.flow.async_progress()):
+            manager.flow.async_abort(result["flow_id"])
+
+    async def assert_competition_rejected(expected_data, expected_reloads):
+        competing = config_flow.PowertechPW200ConfigFlow()
+        competing.hass = hass
+        competing.handler = DOMAIN
+        competing.flow_id = f"synthetic-cancel-competing-{expected_reloads}"
+        competing.context = {"source": SOURCE_RECONFIGURE, "entry_id": entry.entry_id}
+        login.reset_mock()
+        login.side_effect = backend.InvalidAuth("Synthetic rejected login")
+        blocked = await competing.async_step_reconfigure(LOGIN_INPUT)
+        assert blocked["type"] == FlowResultType.ABORT
+        assert blocked["reason"] == "reconfigure_conflict"
+        login.assert_not_called()
+
+        # A previously validated competing pair must be discarded even when
+        # the restored entry data happens to match its original snapshot.
+        _, cert, key = await hass.async_add_executor_job(lambda: provision(
+            access_token=TOKEN,
+            device=backend.PowertechDevice(uuid=THING, endpoint=ENDPOINT, label="Gate"),
+            credentials_base_directory=competing._credentials_base(),
+        ))
+        pair = (cert, key)
+        competing_data = {**expected_data, "cert_path": cert, "key_path": key}
+        conflict = await competing._async_apply_reconfiguration(
+            entry, expected_data, competing_data, pair,
+        )
+        assert conflict == "reconfigure_conflict"
+        assert await hass.async_add_executor_job(candidate_removed, pair)
+        assert dict(entry.data) == expected_data
+        assert dict(entry.options) == options
+        assert len(reloads) == expected_reloads
+        # Both pairs owned by the first transaction survive until recovery.
+        assert await hass.async_add_executor_job(pair_exists, old_pair)
+        assert await hass.async_add_executor_job(pair_exists, first_pair)
+        return competing
+
+    try:
+        await asyncio.wait_for(activation_ready.wait(), timeout=10)
+        tentative = dict(entry.data)
+        assert (tentative["cert_path"], tentative["key_path"]) == first_pair
+        if not cancel_during_rollback:
+            await cancel_ui()
+            await assert_competition_rejected(tentative, 1)
+
+        activation_proceed.set()
+        await asyncio.wait_for(recovery_ready.wait(), timeout=10)
+        assert dict(entry.data) == old_data
+        if cancel_during_rollback:
+            await cancel_ui()
+        competing = await assert_competition_rejected(old_data, 2)
+    finally:
+        activation_proceed.set()
+        recovery_proceed.set()
+        if not task.done():
+            await asyncio.wait_for(task, timeout=10)
+        await hass.async_block_till_done()
+
+    assert dict(entry.data) == old_data and dict(entry.options) == options
+    assert entry.state is ConfigEntryState.LOADED
+    assert len(reloads) == 2
+    assert len(transports) == 4 and transports[3].started
+    assert transports[3].credentials == old_pair
+    assert await hass.async_add_executor_job(read_pair, old_pair) == (OLD_CERTIFICATE, OLD_KEY)
+    assert await hass.async_add_executor_job(candidate_removed, first_pair)
+    assert all(not transport.rejected for transport in transports)
+
+    # The next attempt must reach the normal login path after recovery.
+    retry = await competing.async_step_reconfigure(LOGIN_INPUT)
+    assert retry["type"] == FlowResultType.FORM
+    assert retry["errors"]["base"] == "invalid_auth"
+    assert login.call_count == 1
+
+
 async def test_reconfiguration_preserves_disabled_entry(hass, monkeypatch, tmp_path):
     """Validated data can be saved without activating an explicitly disabled entry."""
     entry, _, transports = await setup_old_entry(hass, monkeypatch, tmp_path)
