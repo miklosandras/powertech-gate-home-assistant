@@ -77,6 +77,31 @@ async def test_account_login_failure_does_not_log_private_exception(hass, monkey
     assert_private_log(caplog, "Unexpected Powertech login error")
 
 
+
+async def test_account_discovery_debug_keeps_private_backend_metadata_out(hass, monkeypatch, caplog):
+    """The actual account selection flow may show labels but not log metadata."""
+    monkeypatch.setattr(config_flow, "login", Mock(return_value="synthetic-token"))
+    monkeypatch.setattr(backend, "_request", Mock(return_value={
+        "admin_devices": [
+            {"uuid": THING, "device_type": "PS19001", "endpoint": ENDPOINT,
+             "uuid_type": PRIVATE_TOKEN, PRIVATE_TOKEN: 1,
+             "devies_info": {PRIVATE_TOKEN: 2, "thing_id": PRIVATE_PATH}},
+            {"uuid": "synthetic-second-gate", "device_type": PRIVATE_TOKEN,
+             "product_type": PRIVATE_PATH, "endpoint": ENDPOINT},
+        ],
+        "custom_info": {PRIVATE_TOKEN: PRIVATE_PATH},
+    }))
+    manager, flow_id = await start_user_flow(hass, "account")
+    with caplog.at_level(logging.DEBUG, logger=backend.__name__):
+        result = await manager.async_configure(flow_id, LOGIN)
+    assert result["type"] == FlowResultType.FORM and result["step_id"] == "device"
+    records = [record.getMessage() for record in caplog.records if record.name == backend.__name__]
+    assert records and any("PS19001" in line for line in records)
+    assert all(PRIVATE_TOKEN not in line and PRIVATE_PATH not in line for line in records)
+    assert not hass.config_entries.async_entries(DOMAIN)
+    manager.async_abort(flow_id)
+
+
 @pytest.mark.parametrize(("error_type", "reason", "message"), [
     (backend.CertificateProvisionError, "certificate_failed", "Powertech certificate creation failed"),
     (backend.PolicyAttachError, "policy_failed", "Powertech AWS policy attach failed"),
