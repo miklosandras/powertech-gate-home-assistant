@@ -104,6 +104,15 @@ def _parse_dev_status(value: object) -> list[int] | None:
     return values if values is not None and len(values) >= 4 else None
 
 
+def _parse_position_payload(payload: str) -> int | None:
+    """Accept bounded ASCII decimal travel with an optional percent suffix."""
+    match = re.fullmatch(r"([0-9]{1,3})%?", payload.strip(" \t\r\n"))
+    if match is None:
+        return None
+    position = int(match[1])
+    return position if position <= 100 else None
+
+
 @dataclass(slots=True)
 class PW200State:
     """Current PW200 state."""
@@ -921,26 +930,16 @@ class PW200Client:
             if self.state.feedback_metadata_invalid:
                 return
 
-            try:
-                value = payload.strip()
-                position = int(
-                    value.removesuffix("%") if self.uses_position_feedback
-                    else value.replace("%", "")
-                )
-            except ValueError:
-                _LOGGER.warning(
-                    "Invalid Powertech position payload"
-                )
+            position = _parse_position_payload(payload)
+            if position is None:
+                _LOGGER.warning("Invalid Powertech position payload")
                 return
 
             retained = getattr(msg, "retain", False)
-            if self.uses_position_feedback and (
-                not 0 <= position <= 100 or retained
-            ):
+            if self.uses_position_feedback and retained:
                 # Retained values have no timestamp and cannot supersede a
                 # live observation or a just-acknowledged command.
                 return
-            position = max(0, min(100, position))
 
             access_mode_feedback = self.uses_access_mode_feedback
             if access_mode_feedback:

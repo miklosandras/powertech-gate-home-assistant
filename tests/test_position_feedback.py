@@ -267,6 +267,54 @@ class PositionFeedbackTests(unittest.TestCase):
             topic=self.client._topic_position, payload=b"0", retain=True))
         self.assertFalse(self.full.is_closed)
 
+    def test_invalid_position_never_establishes_or_replaces_observation(self):
+        invalid = (
+            "-1", "101", "999", "+0", "-0", "0%%", "%0", "1%0", "0 %",
+            "0_0", "0000", "０", "٠", "\u00a00", "0.0", "0\n0", "0\x00",
+            "", "PRIVATE_POSITION_PAYLOAD", "9" * 5000,
+        )
+        for model in ("PS20088D", "PS17066", "PS19001", None):
+            with self.subTest(model=model):
+                self.setUp()
+                self.client.device_type = model
+                self.connect()
+                before = self.client.state
+                with self.assertLogs(api.__name__, level="WARNING") as captured:
+                    for payload in invalid:
+                        receive(self.client, self.client._topic_position, payload)
+                        self.assertEqual(self.client.state, before)
+                        self.assertIsNone(self.full.is_closed)
+                        self.assertIsNone(self.pedestrian.is_closed)
+                        self.assertIsNone(self.position.native_value)
+                    self.client._on_message(None, None, types.SimpleNamespace(
+                        topic=self.client._topic_position, payload=b"0\xff",
+                    ))
+                    self.assertEqual(self.client.state, before)
+                self.assertNotIn("PRIVATE_", " ".join(captured.output))
+                receive(self.client, self.client._topic_position, "40%")
+                before = self.client.state
+                with self.assertLogs(api.__name__, level="WARNING"):
+                    for payload in invalid:
+                        receive(self.client, self.client._topic_position, payload)
+                        self.assertEqual(self.client.state, before)
+                        self.assertFalse(self.full.is_closed)
+                        self.assertFalse(self.pedestrian.is_closed)
+                        self.assertEqual(self.position.native_value, 40)
+                self.assertEqual(self.client._mqtt.published, [])
+
+    def test_valid_decimal_position_and_percent_forms(self):
+        for model in ("PS20088D", "PS17066", "PS19001", None):
+            with self.subTest(model=model):
+                self.setUp()
+                self.client.device_type = model
+                for payload, expected in (("0", 0), ("100%", 100), ("007", 7),
+                                          (" \t42%\r\n", 42), ("001%", 1),
+                                          ("099", 99), ("000%", 0)):
+                    receive(self.client, self.client._topic_position, payload)
+                    self.assertEqual(self.position.native_value, expected)
+                    self.assertEqual(self.full.is_closed, expected == 0)
+                    self.assertEqual(self.pedestrian.is_closed, expected == 0)
+
     def test_position_sensor_unknown_until_event_not_shadow_estimate(self):
         self.shadow()
         self.assertIsNone(self.position.native_value)
