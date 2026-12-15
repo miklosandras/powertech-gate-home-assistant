@@ -46,10 +46,10 @@ def candidate_removed(pair):
     return not Path(pair[0]).parent.exists()
 
 
-async def setup_old_entry(hass, monkeypatch, tmp_path):
+async def setup_old_entry(hass, monkeypatch, tmp_path, *, thing_id=THING):
     """Load legacy credential paths and a custom CA with real synthetic files."""
     def create_files():
-        directory = tmp_path / "powertech_gate" / "accounts" / THING
+        directory = tmp_path / "powertech_gate" / "accounts" / thing_id
         directory.mkdir(parents=True)
         cert, key, ca = (directory / name for name in ("client.crt.pem", "client.key.pem", "ca.pem"))
         for path, content in ((cert, OLD_CERTIFICATE), (key, OLD_KEY), (ca, "SYNTHETIC_CA")):
@@ -64,12 +64,14 @@ async def setup_old_entry(hass, monkeypatch, tmp_path):
             assert read_pair((cert, key)) == (OLD_CERTIFICATE, OLD_KEY)
             self.credentials = (cert, key)
             self.ca_path = ca
+            self.thing_id = thing_id
 
     return await setup_test_gate(
         hass, monkeypatch, {
             "setup_method": "account", "pin_verified": True,
             "cert_path": cert, "key_path": key, "ca_path": ca,
         }, options={"refresh_interval": 180}, transport_class=LegacyMQTT,
+        thing_id=thing_id,
     )
 
 
@@ -78,6 +80,7 @@ def install_account_fakes(
     monkeypatch, tmp_path, *, model="PS19001", pin=True, valid=True, existing=None, tls_error=False,
     pin_value=ENCODED_PIN,
     fail_new_reload=False, old_reload_failures=0, reload_error=ssl.SSLError,
+    device_ids=(THING,), fail_new_reload_for=(),
 ):
     """Use real discovery and candidate shadow parsing without any external I/O."""
     # The official newer Core fixture may reuse its config directory. Give
@@ -86,16 +89,19 @@ def install_account_fakes(
     monkeypatch.setattr(config_flow.PowertechPW200ConfigFlow, "_credentials_base",
                         lambda _flow: str(base))
     login = Mock(return_value=TOKEN)
-    request = Mock(return_value={"admin_devices": [{
-        "uuid": THING, "device_type": model, "endpoint": ENDPOINT,
-    }]})
+    request = Mock(return_value={"admin_devices": [
+        {"uuid": thing_id, "device_type": model, "endpoint": ENDPOINT}
+        for thing_id in device_ids
+    ]})
     certificate = Mock(return_value=(ENDPOINT, "synthetic-arn", NEW_CERTIFICATE, NEW_KEY))
     attach_policy = Mock()
     pairs = []
+    pair_devices = {}
 
     def provision_pair(**kwargs):
         result = backend.provision(**kwargs)
         pairs.append(result[1:])
+        pair_devices[result[1:]] = kwargs["device"].uuid
         return result
 
     provision = Mock(side_effect=provision_pair)
@@ -118,8 +124,10 @@ def install_account_fakes(
     monkeypatch.setattr(api.PW200Client, "validate_files", validate_files)
     transports = existing if existing is not None else []
     first_candidate = len(transports)
-    old_pair = transports[0].credentials if existing else None
-    old_ca = transports[0].ca_path if existing else None
+    old_pairs = {
+        transport.credentials: (transport.ca_path, transport.thing_id)
+        for transport in transports
+    }
 
     reported = {"DEV INFO": f"P190,{model}", "UART VER": 1}
     if valid:
@@ -133,20 +141,24 @@ def install_account_fakes(
         def tls_set(self, **kwargs):
             self.credentials = (kwargs["certfile"], kwargs["keyfile"])
             self.ca_path = kwargs["ca_certs"]
-            if self.credentials == old_pair:
+            if self.credentials in old_pairs:
+                old_ca, self.thing_id = old_pairs[self.credentials]
                 assert self.ca_path == old_ca
                 assert read_pair(self.credentials) == (OLD_CERTIFICATE, OLD_KEY)
             else:
                 assert self.credentials in pairs
+                self.thing_id = pair_devices[self.credentials]
                 assert read_pair(self.credentials) == (NEW_CERTIFICATE, NEW_KEY)
 
         def connect(self, host, port, keepalive):
             nonlocal old_reload_failures
             if not isinstance(self, CandidateMQTT):
-                if self.credentials == old_pair and old_reload_failures:
+                if self.credentials in old_pairs and old_reload_failures:
                     old_reload_failures -= 1
                     raise reload_error("Synthetic runtime reload failure")
-                if self.credentials in pairs and fail_new_reload:
+                if self.credentials in pairs and (
+                    fail_new_reload or self.thing_id in fail_new_reload_for
+                ):
                     raise reload_error("Synthetic runtime reload failure")
             return super().connect(host, port, keepalive)
 
@@ -160,12 +172,12 @@ def install_account_fakes(
                 self.on_subscribe(self, None, mid, [0])
 
         def publish(self, topic, payload, qos):
-            if (topic, payload) != (f"$aws/things/{THING}/shadow/get", "{}"):
+            if (topic, payload) != (f"$aws/things/{self.thing_id}/shadow/get", "{}"):
                 self.rejected.append((topic, payload))
                 raise AssertionError("Unexpected publish during candidate validation")
             result = super().publish(topic, payload, qos)
             message = SimpleNamespace(
-                topic=f"$aws/things/{THING}/shadow/get/accepted",
+                topic=f"$aws/things/{self.thing_id}/shadow/get/accepted",
                 payload=json.dumps({"state": {"reported": reported}}).encode(),
                 retain=False,
             )
@@ -175,7 +187,10 @@ def install_account_fakes(
     def create_transport(*args, **kwargs):
         # Subsequent instances are loaded entries, kept disconnected unless
         # a test explicitly simulates the connection.
-        cls = CandidateMQTT if len(transports) == first_candidate else CredentialMQTT
+        cls = (
+            CandidateMQTT if len(transports) < first_candidate + len(device_ids)
+            else CredentialMQTT
+        )
         transport = cls(*args, **kwargs)
         transports.append(transport)
         return transport
@@ -937,6 +952,114 @@ async def test_cancelled_reconfiguration_keeps_exclusive_activation(
     assert retry["type"] == FlowResultType.FORM
     assert retry["errors"]["base"] == "invalid_auth"
     assert login.call_count == 1
+
+
+
+@pytest.mark.parametrize("fail_first", [False, True])
+async def test_reconfiguration_allows_independent_gate_activation(
+    hass, monkeypatch, tmp_path, fail_first,
+):
+    """Two distinct config entries can activate independent credential pairs."""
+    other_thing = "synthetic-second-gate"
+    first_entry, first_client, first_transports = await setup_old_entry(
+        hass, monkeypatch, tmp_path,
+    )
+    second_entry, _, second_transports = await setup_old_entry(
+        hass, monkeypatch, tmp_path, thing_id=other_thing,
+    )
+    assert first_entry.entry_id != second_entry.entry_id
+    assert first_entry.unique_id != second_entry.unique_id
+    first_data, second_data = dict(first_entry.data), dict(second_entry.data)
+    first_options, second_options = dict(first_entry.options), dict(second_entry.options)
+    first_old = (first_data["cert_path"], first_data["key_path"])
+    second_old = (second_data["cert_path"], second_data["key_path"])
+    transports = first_transports + second_transports
+    _, _, provision, _, _ = install_account_fakes(
+        monkeypatch, tmp_path, existing=transports, device_ids=(THING, other_thing),
+        fail_new_reload_for=(THING,) if fail_first else (),
+    )
+
+    manager = hass.config_entries
+    original_reload = manager.async_reload
+    ready, proceed = asyncio.Event(), asyncio.Event()
+    reloads = []
+
+    async def paused_reload(entry_id):
+        reloads.append(entry_id)
+        if entry_id == first_entry.entry_id and reloads.count(entry_id) == 1:
+            ready.set()
+            await proceed.wait()
+        return await original_reload(entry_id)
+
+    monkeypatch.setattr(manager, "async_reload", paused_reload)
+    result = await start_reconfigure(hass, first_entry)
+    assert result["step_id"] == "pin"
+    first_pair, = provision.pairs
+    first_task = asyncio.create_task(manager.flow.async_configure(
+        result["flow_id"], {"pin": SYNTHETIC_PIN},
+    ))
+    try:
+        await asyncio.wait_for(ready.wait(), timeout=10)
+        tentative = dict(first_entry.data)
+        assert (tentative["cert_path"], tentative["key_path"]) == first_pair
+        assert dict(second_entry.data) == second_data
+
+        # Begin and complete the second real Core flow while the first is paused.
+        second_result = await asyncio.wait_for(
+            start_reconfigure(hass, second_entry), timeout=10,
+        )
+        assert second_result["step_id"] == "pin"
+        assert len(provision.pairs) == 2
+        second_pair = provision.pairs[1]
+        assert len({first_old, second_old, first_pair, second_pair}) == 4
+        second_result = await asyncio.wait_for(
+            manager.flow.async_configure(
+                second_result["flow_id"], {"pin": SYNTHETIC_PIN},
+            ), timeout=10,
+        )
+        assert second_result["type"] == FlowResultType.ABORT
+        assert second_result["reason"] == "reconfigure_successful"
+        assert not first_task.done()
+        assert dict(first_entry.data) == tentative
+        assert hass.data[DOMAIN][first_entry.entry_id] is first_client
+        assert (second_entry.data["cert_path"], second_entry.data["key_path"]) == second_pair
+        assert second_entry.state is ConfigEntryState.LOADED
+        assert dict(second_entry.options) == second_options
+        assert reloads == [first_entry.entry_id, second_entry.entry_id]
+        second_client = hass.data[DOMAIN][second_entry.entry_id]
+        second_runtime = transports[-1]
+        assert second_runtime.thing_id == other_thing and second_runtime.credentials == second_pair
+        assert second_runtime.started and not second_runtime.stopped
+        for pair in (first_old, second_old, first_pair, second_pair):
+            assert await hass.async_add_executor_job(pair_exists, pair)
+    finally:
+        proceed.set()
+        first_result = await asyncio.wait_for(first_task, timeout=10)
+        await hass.async_block_till_done()
+
+    assert first_result["reason"] == (
+        "reconfigure_rolled_back" if fail_first else "reconfigure_successful"
+    )
+    assert reloads == [first_entry.entry_id, second_entry.entry_id, *(
+        [first_entry.entry_id] if fail_first else []
+    )]
+    assert first_entry.state is second_entry.state is ConfigEntryState.LOADED
+    assert dict(first_entry.options) == first_options
+    assert dict(second_entry.options) == second_options
+    assert (first_entry.data["cert_path"], first_entry.data["key_path"]) == (
+        first_old if fail_first else first_pair
+    )
+    assert (second_entry.data["cert_path"], second_entry.data["key_path"]) == second_pair
+    assert hass.data[DOMAIN][second_entry.entry_id] is second_client
+    assert not second_runtime.stopped
+    assert await hass.async_add_executor_job(pair_exists, first_old)
+    assert await hass.async_add_executor_job(pair_exists, second_old)
+    assert await hass.async_add_executor_job(pair_exists, second_pair)
+    if fail_first:
+        assert await hass.async_add_executor_job(candidate_removed, first_pair)
+    else:
+        assert await hass.async_add_executor_job(pair_exists, first_pair)
+    assert all(not transport.rejected for transport in transports)
 
 
 async def test_reconfiguration_preserves_disabled_entry(hass, monkeypatch, tmp_path):

@@ -18,6 +18,8 @@ SOURCE = "test-source"
 class OfflineMQTT:
     """In-memory Paho substitute; never opens a socket or sends a command."""
 
+    thing_id = THING
+
     def __init__(self, *args, **kwargs):
         self.subscriptions = []
         self.publishes = []
@@ -55,8 +57,8 @@ class OfflineMQTT:
     def publish(self, topic, payload, qos):
         # Only these read-only requests are allowed, even in the fake.
         if (topic, payload) not in {
-            (f"$aws/things/{THING}/shadow/get", "{}"),
-            (f"{THING}/wbt01Rx", f"c=READ STATUS;src={SOURCE}"),
+            (f"$aws/things/{self.thing_id}/shadow/get", "{}"),
+            (f"{self.thing_id}/wbt01Rx", f"c=READ STATUS;src={SOURCE}"),
         }:
             self.rejected.append((topic, payload))
             raise AssertionError("Unexpected publish in offline lifecycle test")
@@ -90,7 +92,7 @@ async def discover_uart(hass, mqtt):
 
 async def setup_test_gate(
     hass: HomeAssistant, monkeypatch, extra_data=None, *, omit_fields=(), options=None,
-    transport_class=OfflineMQTT,
+    transport_class=OfflineMQTT, thing_id=THING,
 ):
     """Load an actual config entry using only the guarded fake transport."""
     transports = []
@@ -103,7 +105,7 @@ async def setup_test_gate(
     monkeypatch.setattr(api.mqtt, "Client", create_transport)
     data = {
         "endpoint": ENDPOINT,
-        "thing_id": THING,
+        "thing_id": thing_id,
         "source_id": SOURCE,
         "cert_path": "synthetic-cert.pem",
         "key_path": "synthetic-key.pem",
@@ -117,7 +119,7 @@ async def setup_test_gate(
         domain=DOMAIN,
         title="Synthetic gate",
         data=data,
-        unique_id=THING,
+        unique_id=thing_id,
         version=1,
         minor_version=1,
         source=SOURCE_USER,
