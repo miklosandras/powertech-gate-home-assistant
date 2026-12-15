@@ -4,18 +4,8 @@ from __future__ import annotations
 
 from homeassistant.helpers.device_registry import CONNECTION_NETWORK_MAC, DeviceInfo
 
-from .api import PW200Client
+from .api import PW200Client, format_mac
 from .const import DOMAIN
-
-
-def format_mac(raw: str | None) -> str | None:
-    """Normalize a MAC address for Home Assistant."""
-    if not raw:
-        return None
-    cleaned = "".join(ch for ch in raw if ch.isalnum()).upper()
-    if len(cleaned) != 12:
-        return raw.upper()
-    return ":".join(cleaned[i:i + 2] for i in range(0, 12, 2))
 
 
 def build_device_info(client: PW200Client) -> DeviceInfo:

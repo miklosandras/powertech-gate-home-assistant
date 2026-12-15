@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 from typing import Any
@@ -29,6 +30,7 @@ from .backend import (
     InvalidAuth,
     PolicyAttachError,
     PowertechDevice,
+    discard_candidate_credentials,
     get_devices,
     login,
     provision,
@@ -58,6 +60,10 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+# Keep activation ownership separate from integration runtime data, which is
+# removed during config-entry reload/unload.
+_ACTIVE_RECONFIGURATIONS = f"{DOMAIN}.active_reconfigurations"
+_RUNTIME_READY_TIMEOUT = 15.0
 
 
 def _device_fingerprint(value: object) -> str:
@@ -87,6 +93,229 @@ class PowertechPW200ConfigFlow(
         self._pending_data: dict[str, Any] | None = None
         self._pending_expected_pin: str | None = None
         self._pending_reconfigure_entry_id: str | None = None
+        self._pending_reconfigure_original_data: dict[str, Any] | None = None
+        self._pending_credentials: tuple[str, str] | None = None
+        self._credential_task: asyncio.Task | None = None
+        self._flow_removed = False
+
+    def _credentials_base(self) -> str:
+        return self.hass.config.path("powertech_gate", "accounts")
+
+    async def _async_discard_candidate(self, cert_path: str, key_path: str) -> None:
+        """Never remove a pair referenced by an existing config entry."""
+        for entry in self.hass.config_entries.async_entries(DOMAIN):
+            if (entry.data.get(CONF_CERT_PATH) == cert_path
+                    or entry.data.get(CONF_KEY_PATH) == key_path):
+                return
+        try:
+            await self.hass.async_add_executor_job(
+                discard_candidate_credentials, self._credentials_base(), cert_path, key_path
+            )
+        except (OSError, ValueError):
+            _LOGGER.warning("Could not clean unused Powertech credential candidate")
+
+    @callback
+    def _async_discard_uncommitted(self) -> None:
+        """Dispose of our pair, after any in-flight validation has finished."""
+        if self._pending_credentials is not None:
+            self.hass.async_create_task(
+                self._async_discard_candidate(*self._pending_credentials)
+            )
+            self._pending_credentials = None
+        if (task := self._credential_task) is not None:
+            self._credential_task = None
+
+            def discard_when_ready(done: asyncio.Task) -> None:
+                try:
+                    _, cert_path, key_path, *_ = done.result()
+                except (Exception, asyncio.CancelledError):
+                    return  # Preparation handles failures after file creation.
+                self.hass.async_create_task(self._async_discard_candidate(cert_path, key_path))
+
+            task.add_done_callback(discard_when_ready)
+
+    @callback
+    def async_remove(self) -> None:
+        """Clear temporary credentials and secrets when the flow is removed."""
+        self._flow_removed = True
+        self._async_discard_uncommitted()
+        self._access_token = None
+        self._devices.clear()
+        self._pending_data = None
+        self._pending_expected_pin = None
+        self._pending_title = None
+        self._pending_reconfigure_entry_id = None
+        self._pending_reconfigure_original_data = None
+
+    async def _async_prepare_credentials(
+        self, access_token: str, device: PowertechDevice, ca_path: str | None,
+    ) -> tuple[str, str, str, bool, dict[str, bool], str | None]:
+        """Provision a separate pair and validate it before any entry update."""
+        endpoint, cert_path, key_path = await self.hass.async_add_executor_job(
+            lambda: provision(
+                access_token=access_token,
+                device=device,
+                credentials_base_directory=self._credentials_base(),
+            )
+        )
+        try:
+            await self.hass.async_add_executor_job(
+                PW200Client.validate_files, cert_path, key_path, ca_path
+            )
+            valid, capabilities, expected_pin = await self._async_validate_candidate(
+                endpoint=endpoint, thing_id=device.uuid,
+                cert_path=cert_path, key_path=key_path,
+                device_label=device.label, device_type=device.device_type, ca_path=ca_path,
+            )
+        except BaseException:
+            await self._async_discard_candidate(cert_path, key_path)
+            raise
+        return endpoint, cert_path, key_path, valid, capabilities, expected_pin
+
+    async def _async_prepare_candidate(
+        self, access_token: str, device: PowertechDevice, ca_path: str | None = None,
+    ) -> tuple[str, str, str, bool, dict[str, bool], str | None]:
+        """Keep ownership until preparation completes even if the request is cancelled."""
+        if self._flow_removed:
+            raise asyncio.CancelledError
+        if self._credential_task is not None or self._pending_credentials is not None:
+            raise RuntimeError("Powertech credential preparation is already pending")
+        task = self.hass.async_create_task(
+            self._async_prepare_credentials(access_token, device, ca_path)
+        )
+        self._credential_task = task
+        try:
+            result = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            self._async_discard_uncommitted()
+            raise
+        except Exception:
+            self._credential_task = None
+            raise
+        if self._credential_task is not task:
+            # An explicit flow abort took ownership of cleanup while we waited.
+            raise asyncio.CancelledError
+        self._credential_task = None
+        self._pending_credentials = (result[1], result[2])
+        return result
+
+    def _retain_candidate(self, result: FlowResult) -> FlowResult:
+        """Transfer ownership to the entry after successful validation/PIN."""
+        self._pending_credentials = None
+        return result
+
+    async def _async_wait_for_runtime_ready(self, entry: config_entries.ConfigEntry) -> bool:
+        """Bound initial broker/subscription readiness after a successful reload."""
+        try:
+            async with asyncio.timeout(_RUNTIME_READY_TIMEOUT):
+                while entry.state is config_entries.ConfigEntryState.LOADED:
+                    client = self.hass.data.get(DOMAIN, {}).get(entry.entry_id)
+                    if isinstance(client, PW200Client) and client.runtime_mqtt_ready:
+                        return True
+                    await asyncio.sleep(0.1)
+        except TimeoutError:
+            _LOGGER.warning("Powertech MQTT readiness not confirmed after credential reload")
+        return False
+
+    async def _async_apply_reconfiguration(
+        self, entry: config_entries.ConfigEntry, original_data: dict[str, Any],
+        data: dict[str, Any], candidate: tuple[str, str],
+    ) -> str:
+        """Activate a validated pair, restoring the previous data on reload failure."""
+        manager = self.hass.config_entries
+
+        def has_data(expected: dict[str, Any]) -> bool:
+            return manager.async_get_entry(entry.entry_id) is entry and dict(entry.data) == expected
+
+        async def reload_entry() -> bool:
+            try:
+                reloaded = await manager.async_reload(entry.entry_id)
+            except Exception:
+                _LOGGER.warning("Powertech entry reload failed during credential reconfiguration")
+                return False
+            expected_state = (
+                config_entries.ConfigEntryState.NOT_LOADED if entry.disabled_by
+                else config_entries.ConfigEntryState.LOADED
+            )
+            if not reloaded or entry.state is not expected_state:
+                return False
+            # A disabled entry intentionally has no live runtime.
+            if entry.disabled_by:
+                return True
+            return await self._async_wait_for_runtime_ready(entry)
+
+        # Checking the snapshot alone is insufficient: another activation can
+        # temporarily expose its new entry data before its reload has succeeded.
+        # Claim ownership before any await and retain it through rollback.
+        active = self.hass.data.setdefault(_ACTIVE_RECONFIGURATIONS, set())
+        if entry.entry_id in active or not has_data(original_data):
+            await self._async_discard_candidate(*candidate)
+            return "reconfigure_conflict"
+        active.add(entry.entry_id)
+
+        try:
+            try:
+                manager.async_update_entry(entry, data=data)
+            except Exception:
+                # The update may have raised after changing the in-memory data
+                # or scheduling a persistent save. Never delete either pair.
+                _LOGGER.warning("Powertech entry data update failed during reconfiguration")
+                if has_data(data):
+                    try:
+                        manager.async_update_entry(entry, data=original_data)
+                    except Exception:
+                        _LOGGER.warning("Powertech entry data restore failed during reconfiguration")
+                    else:
+                        if has_data(original_data):
+                            await reload_entry()
+                return "reconfigure_update_failed"
+            reloaded = await reload_entry()
+            if not has_data(data):
+                return "reconfigure_conflict"
+            if reloaded:
+                return "reconfigure_successful"
+
+            try:
+                manager.async_update_entry(entry, data=original_data)
+            except Exception:
+                _LOGGER.warning("Powertech entry data restore failed during reconfiguration")
+                return "reconfigure_update_failed"
+            restored = await reload_entry()
+            if not has_data(original_data):
+                return "reconfigure_conflict"
+            if restored:
+                await self._async_discard_candidate(*candidate)
+                return "reconfigure_rolled_back"
+
+            # A runtime may still reference either pair. Retain both on uncertainty.
+            _LOGGER.warning("Powertech entry reload failed after restoring previous credentials")
+            return "reconfigure_rollback_failed"
+        except asyncio.CancelledError:
+            # On shutdown retain both pairs; restore the saved data if still ours.
+            if has_data(data):
+                try:
+                    manager.async_update_entry(entry, data=original_data)
+                except Exception:
+                    _LOGGER.warning("Powertech entry data restore failed during cancellation")
+            raise
+        finally:
+            active.discard(entry.entry_id)
+
+    async def _async_finish_reconfiguration(
+        self, entry: config_entries.ConfigEntry, original_data: dict[str, Any] | None,
+        data: dict[str, Any],
+    ) -> FlowResult:
+        """Transfer cleanup ownership to a task before committing the new data."""
+        if original_data is None or self._pending_credentials is None:
+            return self.async_abort(reason="account_session_lost")
+        candidate = self._pending_credentials
+        self._pending_credentials = None
+        # A cancelled UI request must not interrupt activation or rollback.
+        task = self.hass.async_create_task(
+            self._async_apply_reconfiguration(entry, original_data, data, candidate)
+        )
+        reason = await asyncio.shield(task)
+        return self.async_abort(reason=reason)
 
     async def async_step_user(
         self,
@@ -139,9 +368,8 @@ class PowertechPW200ConfigFlow(
                 errors["base"] = "cannot_connect"
 
             except Exception:
-                _LOGGER.exception(
-                    "Unexpected Powertech login error"
-                )
+                # Backend exceptions may contain credentials or private URLs.
+                _LOGGER.error("Unexpected Powertech login error")
                 errors["base"] = "unknown"
 
             else:
@@ -259,6 +487,7 @@ class PowertechPW200ConfigFlow(
         key_path: str,
         device_label: str,
         device_type: str | None,
+        ca_path: str | None = None,
     ) -> tuple[bool, dict[str, bool], str | None]:
         """Validate the AWS/WBT shadow without moving the gate."""
         client = await self.hass.async_add_executor_job(
@@ -268,7 +497,7 @@ class PowertechPW200ConfigFlow(
                 source_id=DEFAULT_SOURCE_ID,
                 cert_path=cert_path,
                 key_path=key_path,
-                ca_path=None,
+                ca_path=ca_path,
                 event_loop=self.hass.loop,
                 device_label=device_label,
                 device_type=device_type,
@@ -277,19 +506,27 @@ class PowertechPW200ConfigFlow(
 
         try:
             await self.hass.async_add_executor_job(client.start)
-            valid, capabilities = await self.hass.async_add_executor_job(
+            valid, _ = await self.hass.async_add_executor_job(
                 client.wait_for_shadow_capabilities,
                 12.0,
             )
-            _LOGGER.debug(
-                "Powertech candidate validation uuid=%s valid=%s capabilities=%s",
-                thing_id[:8],
-                valid,
-                capabilities,
-            )
-            return valid, capabilities, client.decoded_pin
         finally:
             await self.hass.async_add_executor_job(client.stop)
+
+        # Read the final observation after the candidate's MQTT loop stops.
+        # A malformed update after the wait cannot become a successful
+        # no-PIN flow, and a timeout cannot become success.
+        current_valid, capabilities, expected_pin = await self.hass.async_add_executor_job(
+            client.shadow_validation_result
+        )
+        valid = valid and current_valid
+        _LOGGER.debug(
+            "Powertech candidate validation fingerprint=%s valid=%s capabilities=%s",
+            _device_fingerprint(thing_id),
+            valid,
+            capabilities,
+        )
+        return valid, capabilities, expected_pin
 
     async def _async_provision_device(
         self,
@@ -303,48 +540,9 @@ class PowertechPW200ConfigFlow(
         )
         self._abort_if_unique_id_configured()
 
-        credentials_base = (
-            self.hass.config.path(
-                "powertech_gate",
-                "accounts",
-            )
-        )
-
         try:
-            (
-                endpoint,
-                cert_path,
-                key_path,
-            ) = (
-                await self.hass.async_add_executor_job(
-                    lambda: provision(
-                        access_token=(
-                            self._access_token
-                        ),
-                        device=device,
-                        credentials_base_directory=(
-                            credentials_base
-                        ),
-                    )
-                )
-            )
-
-            await self.hass.async_add_executor_job(
-                PW200Client.validate_files,
-                cert_path,
-                key_path,
-                None,
-            )
-
-            protocol_validated, capabilities, expected_pin = (
-                await self._async_validate_candidate(
-                    endpoint=endpoint,
-                    thing_id=device.uuid,
-                    cert_path=cert_path,
-                    key_path=key_path,
-                    device_label=device.label,
-                    device_type=device.device_type,
-                )
+            endpoint, cert_path, key_path, protocol_validated, capabilities, expected_pin = (
+                await self._async_prepare_candidate(self._access_token, device)
             )
             if not protocol_validated:
                 _LOGGER.warning(
@@ -358,33 +556,25 @@ class PowertechPW200ConfigFlow(
                 )
 
         except CertificateProvisionError:
-            _LOGGER.exception(
-                "Powertech certificate creation failed"
-            )
+            _LOGGER.error("Powertech certificate creation failed")
             return self.async_abort(
                 reason="certificate_failed"
             )
 
         except PolicyAttachError:
-            _LOGGER.exception(
-                "Powertech AWS policy attach failed"
-            )
+            _LOGGER.error("Powertech AWS policy attach failed")
             return self.async_abort(
                 reason="policy_failed"
             )
 
         except (CannotConnect, InvalidAuth):
-            _LOGGER.exception(
-                "Powertech backend provisioning failed"
-            )
+            _LOGGER.error("Powertech backend provisioning failed")
             return self.async_abort(
                 reason="cannot_connect"
             )
 
         except Exception:
-            _LOGGER.exception(
-                "Unexpected Powertech provisioning error"
-            )
+            _LOGGER.error("Unexpected Powertech provisioning error")
             return self.async_abort(
                 reason="provision_failed"
             )
@@ -408,7 +598,9 @@ class PowertechPW200ConfigFlow(
         }
 
         if expected_pin is None:
-            return self.async_create_entry(title=device.label, data=pending_data)
+            return self._retain_candidate(
+                self.async_create_entry(title=device.label, data=pending_data)
+            )
 
         self._pending_title = device.label
         self._pending_data = pending_data
@@ -442,15 +634,15 @@ class PowertechPW200ConfigFlow(
                         self._pending_reconfigure_entry_id
                     )
                     self._pending_reconfigure_entry_id = None
+                    original_data = self._pending_reconfigure_original_data
+                    self._pending_reconfigure_original_data = None
                     if entry is None:
                         return self.async_abort(reason="account_session_lost")
-                    return self.async_update_and_abort(
-                        entry, data=data, reason="reconfigure_successful"
-                    )
+                    return await self._async_finish_reconfiguration(entry, original_data, data)
 
                 title = self._pending_title or "Powertech Gate"
                 self._pending_title = None
-                return self.async_create_entry(title=title, data=data)
+                return self._retain_candidate(self.async_create_entry(title=title, data=data))
 
         return self.async_show_form(
             step_id="pin",
@@ -476,6 +668,9 @@ class PowertechPW200ConfigFlow(
         errors: dict[str, str] = {}
 
         if user_input is not None:
+            if entry.entry_id in self.hass.data.get(_ACTIVE_RECONFIGURATIONS, ()):
+                return self.async_abort(reason="reconfigure_conflict")
+            original_data = dict(entry.data)
             try:
                 access_token = await self.hass.async_add_executor_job(
                     login,
@@ -491,14 +686,14 @@ class PowertechPW200ConfigFlow(
             except CannotConnect:
                 errors["base"] = "cannot_connect"
             except Exception:
-                _LOGGER.exception("Unexpected reconfigure login error")
+                _LOGGER.error("Unexpected reconfigure login error")
                 errors["base"] = "unknown"
             else:
                 selected = next(
                     (
                         device
                         for device in devices
-                        if device.uuid == entry.data.get(CONF_THING_ID)
+                        if device.uuid == original_data.get(CONF_THING_ID)
                     ),
                     None,
                 )
@@ -506,48 +701,22 @@ class PowertechPW200ConfigFlow(
                     errors["base"] = "device_not_in_account"
                 else:
                     self._access_token = access_token
-                    credentials_base = self.hass.config.path(
-                        "powertech_gate",
-                        "accounts",
-                    )
                     try:
-                        endpoint, cert_path, key_path = (
-                            await self.hass.async_add_executor_job(
-                                lambda: provision(
-                                    access_token=access_token,
-                                    device=selected,
-                                    credentials_base_directory=(
-                                        credentials_base
-                                    ),
-                                )
+                        endpoint, cert_path, key_path, protocol_validated, capabilities, expected_pin = (
+                            await self._async_prepare_candidate(
+                                access_token, selected, original_data.get(CONF_CA_PATH) or None
                             )
                         )
                     except CertificateProvisionError:
-                        return self.async_abort(
-                            reason="certificate_failed"
-                        )
+                        return self.async_abort(reason="certificate_failed")
                     except PolicyAttachError:
-                        return self.async_abort(
-                            reason="policy_failed"
-                        )
+                        return self.async_abort(reason="policy_failed")
+                    except (CannotConnect, InvalidAuth):
+                        return self.async_abort(reason="cannot_connect")
                     except Exception:
-                        _LOGGER.exception(
-                            "Unexpected reconfigure provisioning error"
-                        )
-                        return self.async_abort(
-                            reason="provision_failed"
-                        )
+                        _LOGGER.error("Unexpected reconfigure provisioning error")
+                        return self.async_abort(reason="provision_failed")
 
-                    protocol_validated, capabilities, expected_pin = (
-                        await self._async_validate_candidate(
-                            endpoint=endpoint,
-                            thing_id=selected.uuid,
-                            cert_path=cert_path,
-                            key_path=key_path,
-                            device_label=selected.label,
-                            device_type=selected.device_type,
-                        )
-                    )
                     if not protocol_validated:
                         _LOGGER.warning(
                             "Reconfigured Powertech candidate failed passive shadow "
@@ -560,7 +729,7 @@ class PowertechPW200ConfigFlow(
                         )
 
                     new_data = {
-                        **entry.data,
+                        **original_data,
                         CONF_ENDPOINT: endpoint,
                         CONF_CERT_PATH: cert_path,
                         CONF_KEY_PATH: key_path,
@@ -573,14 +742,15 @@ class PowertechPW200ConfigFlow(
                     }
 
                     if expected_pin is None:
-                        return self.async_update_and_abort(
-                            entry, data=new_data, reason="reconfigure_successful"
+                        return await self._async_finish_reconfiguration(
+                            entry, original_data, new_data
                         )
 
                     self._pending_title = entry.title
                     self._pending_data = new_data
                     self._pending_expected_pin = expected_pin
                     self._pending_reconfigure_entry_id = entry.entry_id
+                    self._pending_reconfigure_original_data = original_data
                     return await self.async_step_pin()
 
 
@@ -639,9 +809,7 @@ class PowertechPW200ConfigFlow(
                 errors["base"] = "file_not_found"
 
             except Exception:
-                _LOGGER.exception(
-                    "Manual certificate validation failed"
-                )
+                _LOGGER.error("Manual certificate validation failed")
                 errors[
                     "base"
                 ] = "invalid_certificate"

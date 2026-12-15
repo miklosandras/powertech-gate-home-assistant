@@ -6,6 +6,16 @@ AWS IoT gate controllers.
 > This project is community-developed and is not affiliated with or endorsed by
 > Powertech Automation.
 
+## 0.9.16
+
+The release candidate received positive maintainer feedback in a real Home Assistant
+installation. The stable release promotes the same integration code, with version
+and documentation changes only. See [the changelog](CHANGELOG.md) and
+[PS19001 feedback notes](PS19001_FEEDBACK.md) for limitations and recovery.
+Make a private Home Assistant backup before updating or reconfiguring.
+The whole-gate binary sensor is controller/cloud-derived, not an independent
+safety/security contact. Unknown or unavailable does not confirm closure.
+
 ## Features
 
 - UI-based setup
@@ -154,12 +164,17 @@ A confirmed PS20088-family device exposes:
 
 - **Gate** cover
 - **Pedestrian gate** cover
-- **IP address** diagnostic sensor
-- **Wi-Fi MAC** diagnostic sensor
+- **IP address** diagnostic sensor (disabled by default for new entities)
+- **Wi-Fi MAC** diagnostic sensor (disabled by default for new entities)
 
 Known pedestrian-capable PS20040/PS20040D and PS17066/PS17066C devices should
 also expose the **Pedestrian gate** cover after updating and running
 **Reconfigure** so the stored capability flags are refreshed.
+
+PS19001 with UART 1 also exposes **Gate state**, independent of the two access
+mode covers. Off indicates fresh controller-derived closure evidence; on means
+not closed, and unknown/unavailable is not confirmation of closure. Do not rely
+on it for safety or security decisions. See [PS19001 feedback notes](PS19001_FEEDBACK.md).
 
 The device registry also receives runtime metadata such as model and firmware
 after the AWS IoT shadow is received.
@@ -184,7 +199,18 @@ Use Home Assistant's **Reconfigure** action to sign in again, verify the gate
 PIN and provision a fresh AWS IoT client certificate for the configured gate.
 
 After a model-capability update, running **Reconfigure** is also required to
-refresh stored capability flags such as `pedestrian_supported`.
+refresh stored capability flags such as `pedestrian_supported`. Otherwise,
+reconfiguration is not required merely to update the integration.
+
+New credentials are staged separately from the existing files. After passive
+validation and any required PIN check, activation waits up to 15 seconds for
+MQTT connection and shadow response subscriptions (unless the entry is disabled).
+A failed activation attempts to restore the previous configuration; both pairs
+are retained when the save, restoration or runtime readiness is uncertain.
+A slow broker can therefore trigger rollback. Make a private, recoverable backup
+before reconfiguration. Do not delete retained pairs or revoke cloud certificates
+as a recovery shortcut. Local restoration does not guarantee cloud authorization.
+See the [changelog](CHANGELOG.md) for recovery limitations.
 
 ## Diagnostics
 
