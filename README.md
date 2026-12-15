@@ -6,6 +6,14 @@ AWS IoT gate controllers.
 > This project is community-developed and is not affiliated with or endorsed by
 > Powertech Automation.
 
+## 0.9.16 release candidate
+
+This opt-in test version is not a stable release. See [the changelog](CHANGELOG.md)
+and [PS19001 feedback notes](PS19001_FEEDBACK.md) for limitations and recovery.
+Make a private Home Assistant backup before testing or reconfiguring.
+The new whole-gate binary sensor is controller/cloud-derived, not an independent
+safety/security contact. Unknown or unavailable does not confirm closure.
+
 ## Features
 
 - UI-based setup

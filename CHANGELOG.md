@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.16-rc.1 — Release candidate
+
+**Opt-in testing only.** The previous stable release remains 0.9.15. This release candidate has passed isolated Home Assistant regression tests but has not been validated on physical gates or against live cloud credential rotation.
+
+- Add conservative whole-gate state reporting for PS19001 with UART 1, independent of the selected cover access mode (contributions from #7 and #8).
+- Validate position, status, PIN and acknowledgement metadata; invalidate stale closure evidence on disconnect/reconnect, malformed or adverse feedback. Early status replies are applied only after successful local publish.
+- Improve private diagnostic logging, device metadata and periodic shadow refresh recovery.
+- Stage newly provisioned certificate/key pairs separately; preserve existing files until validation and activation, wait for MQTT connection and both shadow response subscriptions (bounded to 15 seconds), and attempt rollback on failed activation. Keep both pairs when configuration save, restoration or runtime readiness is uncertain.
+- Expand offline integration and lifecycle tests across Home Assistant 2026.3.0, 2026.10.2 and 2026.12.2.
+
+**Testing and recovery:** Make a private, recoverable Home Assistant backup before installing or reconfiguring. Check existing entities and read-only state feedback first. Do not rely on the gate state sensor as a safety or security contact: off represents controller/cloud-derived closure evidence, on represents not closed, and unknown/unavailable never establishes closure. Delayed unmarked protocol replies may still be ambiguous; physical acceptance, STOP/reversal behavior, live cloud authorization and abrupt process termination recovery remain unverified. Do not delete retained credential pairs or revoke certificates as a recovery shortcut. Restore a known-good backup with Home Assistant's supported restore process if needed; cloud-side authorization may still require owner/vendor assistance.
+
 ## 0.9.15
 - Fix Home Assistant startup waiting on the indefinitely running periodic shadow refresh task (fixes #2).
 - Register periodic shadow refresh as a config-entry-owned background task, with Home Assistant managing its lifecycle during unload.
