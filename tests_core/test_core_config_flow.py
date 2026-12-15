@@ -1250,3 +1250,52 @@ async def test_manual_setup_rejects_missing_certificate(hass, tmp_path, monkeypa
     assert result["type"] == FlowResultType.FORM and result["errors"]["base"] == "file_not_found"
     assert not hass.config_entries.async_entries(DOMAIN)
     forbidden_transport.assert_not_called()
+
+
+@pytest.mark.parametrize("failure_point", ["before_update", "after_update", "restore"])
+async def test_reconfiguration_entry_update_error_retains_both_pairs(
+    hass, monkeypatch, tmp_path, caplog, failure_point,
+):
+    entry, _, transports = await setup_old_entry(hass, monkeypatch, tmp_path)
+    old_data, old_options = dict(entry.data), dict(entry.options)
+    old_pair = (old_data["cert_path"], old_data["key_path"])
+    _, _, provision, _, _ = install_account_fakes(
+        monkeypatch, tmp_path, existing=transports,
+        fail_new_reload=failure_point == "restore",
+    )
+    result = await start_reconfigure(hass, entry)
+    assert result["step_id"] == "pin"
+    candidate, = provision.pairs
+    manager = hass.config_entries
+    original_update = manager.async_update_entry
+    calls = []
+
+    def failing_update(target, **kwargs):
+        if target is not entry or "data" not in kwargs:
+            return original_update(target, **kwargs)
+        calls.append(dict(kwargs["data"]))
+        if len(calls) == 1 and failure_point == "before_update":
+            raise OSError("SYNTHETIC_PRIVATE_UPDATE_ERROR")
+        if len(calls) == 2 and failure_point == "restore":
+            raise OSError("SYNTHETIC_PRIVATE_UPDATE_ERROR")
+        result = original_update(target, **kwargs)
+        if len(calls) == 1 and failure_point == "after_update":
+            raise OSError("SYNTHETIC_PRIVATE_UPDATE_ERROR")
+        return result
+
+    monkeypatch.setattr(manager, "async_update_entry", failing_update)
+    result = await manager.flow.async_configure(result["flow_id"], {"pin": SYNTHETIC_PIN})
+    assert result["type"] == FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_update_failed"
+    assert dict(entry.options) == old_options
+    assert len(calls) == (1 if failure_point == "before_update" else 2)
+    if failure_point != "restore":
+        assert dict(entry.data) == old_data
+        assert entry.state is ConfigEntryState.LOADED
+    else:
+        assert (entry.data["cert_path"], entry.data["key_path"]) == candidate
+    assert await hass.async_add_executor_job(pair_exists, old_pair)
+    assert await hass.async_add_executor_job(pair_exists, candidate)
+    assert "SYNTHETIC_PRIVATE_UPDATE_ERROR" not in caplog.text
+    assert all(not transport.rejected for transport in transports)
+    assert entry.entry_id not in hass.data.get(config_flow._ACTIVE_RECONFIGURATIONS, ())

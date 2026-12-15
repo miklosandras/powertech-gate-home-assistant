@@ -254,14 +254,32 @@ class PowertechPW200ConfigFlow(
         active.add(entry.entry_id)
 
         try:
-            manager.async_update_entry(entry, data=data)
+            try:
+                manager.async_update_entry(entry, data=data)
+            except Exception:
+                # The update may have raised after changing the in-memory data
+                # or scheduling a persistent save. Never delete either pair.
+                _LOGGER.warning("Powertech entry data update failed during reconfiguration")
+                if has_data(data):
+                    try:
+                        manager.async_update_entry(entry, data=original_data)
+                    except Exception:
+                        _LOGGER.warning("Powertech entry data restore failed during reconfiguration")
+                    else:
+                        if has_data(original_data):
+                            await reload_entry()
+                return "reconfigure_update_failed"
             reloaded = await reload_entry()
             if not has_data(data):
                 return "reconfigure_conflict"
             if reloaded:
                 return "reconfigure_successful"
 
-            manager.async_update_entry(entry, data=original_data)
+            try:
+                manager.async_update_entry(entry, data=original_data)
+            except Exception:
+                _LOGGER.warning("Powertech entry data restore failed during reconfiguration")
+                return "reconfigure_update_failed"
             restored = await reload_entry()
             if not has_data(original_data):
                 return "reconfigure_conflict"
@@ -275,7 +293,10 @@ class PowertechPW200ConfigFlow(
         except asyncio.CancelledError:
             # On shutdown retain both pairs; restore the saved data if still ours.
             if has_data(data):
-                manager.async_update_entry(entry, data=original_data)
+                try:
+                    manager.async_update_entry(entry, data=original_data)
+                except Exception:
+                    _LOGGER.warning("Powertech entry data restore failed during cancellation")
             raise
         finally:
             active.discard(entry.entry_id)

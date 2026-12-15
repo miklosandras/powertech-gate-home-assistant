@@ -74,6 +74,7 @@
       "reconfigure_successful": "A Powertech kapu újrabeállítása sikerült.",
       "reconfigure_rolled_back": "Az újrabeállítás sikertelen. A korábbi konfiguráció visszaállítása és újratöltése sikerült.",
       "reconfigure_rollback_failed": "Az újrabeállítás sikertelen. A korábbi konfiguráció visszaállt, de az újratöltése nem sikerült. Mindkét tanúsítvány- és kulcspár megmaradt. Újabb próbálkozás előtt ellenőrizd az integrációt.",
+      "reconfigure_update_failed": "A konfiguráció mentése vagy visszaállítása nem volt megbízhatóan végrehajtható. Mindkét tanúsítvány- és kulcspár megmaradt. Újabb próbálkozás előtt ellenőrizd az integráció aktuális beállításait.",
       "reconfigure_conflict": "Az újrabeállítás közben megváltozott a konfiguráció. Nem történt további módosítás. Újabb próbálkozás előtt ellenőrizd az integráció aktuális beállításait.",
       "unsupported_protocol": "Az eszköz rendelkezik AWS IoT végponttal, de a Powertech kapuprotokoll szükséges DEV INFO / DEV STATUS shadow mezői nem érkeztek meg. A kapuvezérlés biztonsági okból nem lett engedélyezve."
     }
