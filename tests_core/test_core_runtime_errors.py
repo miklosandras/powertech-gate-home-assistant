@@ -12,9 +12,9 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import CoreState
 from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady
 
-from custom_components.powertech_gate import api
+from custom_components.powertech_gate import api, _async_periodic_shadow_refresh
 from custom_components.powertech_gate.const import DOMAIN
-from tests_core.test_core_lifecycle import OfflineMQTT, setup_test_gate
+from tests_core.test_core_lifecycle import OfflineMQTT, connect, setup_test_gate
 
 
 PRIVATE_DETAIL = "SYNTHETIC_PRIVATE_RUNTIME_ERROR"
@@ -174,3 +174,33 @@ async def test_temporary_runtime_error_retries_and_recovers_privately(hass, monk
     assert not revived.is_connected and revived.physical_gate_closed is None
     assert PRIVATE_PATH not in caplog.text and PRIVATE_DETAIL not in caplog.text
     assert all(not mqtt.publishes and not mqtt.rejected for mqtt in transports)
+
+
+async def test_periodic_shadow_refresh_recovers_from_transport_failure(hass, monkeypatch, caplog):
+    _, client, transports = await setup_test_gate(hass, monkeypatch)
+    transport, = transports
+    await connect(hass, transport)
+    original_publish = transport.publish
+    calls = []
+
+    def flaky_publish(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError(PRIVATE_DETAIL)
+        return original_publish(*args, **kwargs)
+
+    monkeypatch.setattr(transport, "publish", flaky_publish)
+    intervals = []
+
+    async def sleep(delay):
+        intervals.append(delay)
+        if len(intervals) == 3:
+            raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await _async_periodic_shadow_refresh(hass, client, 30, sleep=sleep)
+    assert intervals == [30, 30, 30]
+    assert len(calls) == 2
+    assert "Powertech periodic shadow refresh failed" in caplog.text
+    assert PRIVATE_DETAIL not in caplog.text
+    assert not transport.rejected

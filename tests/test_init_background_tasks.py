@@ -5,11 +5,13 @@ These tests use local Home Assistant stand-ins and never contact a gate or MQTT.
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 from pathlib import Path
 import sys
 import types
 import unittest
+from unittest.mock import Mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -151,6 +153,25 @@ class BackgroundRefreshTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.client.status_feedback_enabled)
         self.assertIn("binary_sensor", hass.config_entries.forwarded[1])
         self.assertNotIn("entry-id_refresh_task", hass.data["powertech_gate"])
+
+
+    async def test_shadow_refresh_recovers_from_publish_exception_and_cancels(self):
+        hass = FakeHass()
+        self.client.is_connected = True
+        self.client.request_shadow = Mock(side_effect=[OSError("SYNTHETIC_PRIVATE_DETAIL"), True])
+        intervals = []
+
+        async def sleep(delay):
+            intervals.append(delay)
+            if len(intervals) == 3:
+                raise asyncio.CancelledError
+
+        with self.assertLogs(self.integration.__name__, level="WARNING") as logs:
+            with self.assertRaises(asyncio.CancelledError):
+                await self.integration._async_periodic_shadow_refresh(hass, self.client, 30, sleep=sleep)
+        self.assertEqual(intervals, [30, 30, 30])
+        self.assertEqual(self.client.request_shadow.call_count, 2)
+        self.assertNotIn("SYNTHETIC_PRIVATE_DETAIL", "\n".join(logs.output))
 
     async def test_successful_unload_cleans_runtime_resources(self):
         hass = FakeHass()
