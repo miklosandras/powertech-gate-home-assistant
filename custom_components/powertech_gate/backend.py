@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import hashlib
 import logging
 import json
+import re
 import os
 from pathlib import Path
 import tempfile
@@ -159,17 +160,10 @@ def login(username: str, password: str) -> str:
 
 
 def _endpoint_region(endpoint: object) -> str | None:
-    """Extract only the AWS region label from an IoT endpoint for diagnostics."""
-    if not isinstance(endpoint, str):
-        return None
-    marker = ".iot."
-    suffix = ".amazonaws.com"
-    if marker not in endpoint or not endpoint.endswith(suffix):
-        return None
-    try:
-        return endpoint.split(marker, 1)[1].removesuffix(suffix) or None
-    except (AttributeError, IndexError):
-        return None
+    """Expose only the known fleet region, never arbitrary endpoint text."""
+    if isinstance(endpoint, str) and endpoint.endswith(".iot.eu-central-1.amazonaws.com"):
+        return "eu-central-1"
+    return None
 
 
 def _fingerprint(value: object) -> str | None:
@@ -275,6 +269,29 @@ def _iter_candidate_device_items(item: dict):
     yield from _iter_nested_device_items(item.get("devies_info"))
 
 
+# Only fixed schema keys may appear in logs. JSON object keys may themselves
+# be identifiers or user-supplied data (including those in custom_info).
+_DISCOVERY_LOG_KEYS = frozenset({
+    "uuid", "UID", "uid", "device_uuid", "uuid_type", "uuidType", "UUIDType",
+    "devies_type", "devices_type", "device_type", "deviceType",
+    "product_type", "productType", "iot_endpoint", "awsEndpoint", "aws_endpoint",
+    "endpoint", "bt_mac_address", "btMacAddress", "pin_code", "pinCode",
+    "admin_user", "adminUser", "organization", "devies_info", "thing", "thing_name",
+    "thingName", "thing_id", "thingId", "aws_thing", "awsThing", "aws_thing_name",
+    "awsThingName", "iot_thing", "iotThing", "iot_thing_name", "iotThingName",
+    "client_id", "clientId", "device_id", "deviceId",
+})
+
+
+def _safe_discovery_type(value: object) -> str | int | None:
+    """Retain bounded model-shaped identifiers or small numeric type codes."""
+    if type(value) is int and 0 <= value <= 255:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"(?:PS[0-9]{5}[A-Z]{0,2}|WBT[0-9]{2})", value):
+        return value
+    return None
+
+
 def _redact_device_for_debug(item: dict) -> dict:
     """Return only non-secret device discovery metadata for logs."""
     if not isinstance(item, dict):
@@ -282,7 +299,7 @@ def _redact_device_for_debug(item: dict) -> dict:
 
     embedded = _decode_embedded_device_info(item.get("devies_info"))
     if isinstance(embedded, dict):
-        embedded_keys = sorted(embedded.keys())
+        embedded_keys = sorted(_DISCOVERY_LOG_KEYS.intersection(embedded))
         embedded_items = 1
         embedded_identifier_candidates = _identifier_candidates_for_debug(
             embedded
@@ -294,6 +311,7 @@ def _redact_device_for_debug(item: dict) -> dict:
                 for child in embedded
                 if isinstance(child, dict)
                 for key in child.keys()
+                if key in _DISCOVERY_LOG_KEYS
             }
         )
         embedded_items = sum(isinstance(child, dict) for child in embedded)
@@ -312,7 +330,8 @@ def _redact_device_for_debug(item: dict) -> dict:
         embedded_identifier_candidates = []
 
     return {
-        "keys": sorted(item.keys()),
+        "keys": sorted(_DISCOVERY_LOG_KEYS.intersection(item)),
+        "unknown_key_count": len(set(item) - _DISCOVERY_LOG_KEYS),
         "uuid_fingerprint": _fingerprint(
             item.get("uuid")
             or item.get("UID")
@@ -320,21 +339,11 @@ def _redact_device_for_debug(item: dict) -> dict:
             or item.get("device_uuid")
         ),
         "identifier_candidates": _identifier_candidates_for_debug(item),
-        "uuid_type": (
-            item.get("uuid_type")
-            or item.get("uuidType")
-            or item.get("UUIDType")
-        ),
-        "device_type": (
-            item.get("devies_type")
-            or item.get("devices_type")
-            or item.get("device_type")
-            or item.get("deviceType")
-        ),
-        "product_type": (
-            item.get("product_type")
-            or item.get("productType")
-        ),
+        "uuid_type": _safe_discovery_type(_device_value(item, "uuid_type", "uuidType", "UUIDType")),
+        "device_type": _safe_discovery_type(_device_value(
+            item, "devies_type", "devices_type", "device_type", "deviceType",
+        )),
+        "product_type": _safe_discovery_type(_device_value(item, "product_type", "productType")),
         "has_iot_endpoint": bool(
             item.get("iot_endpoint")
             or item.get("awsEndpoint")
@@ -458,8 +467,8 @@ def get_devices(access_token: str) -> list[PowertechDevice]:
     if custom_info is not None:
         if isinstance(custom_info, dict):
             _LOGGER.debug(
-                "Powertech discovery custom_info keys=%s",
-                sorted(custom_info.keys()),
+                "Powertech discovery custom_info key_count=%d",
+                len(custom_info),
             )
         elif isinstance(custom_info, list):
             _LOGGER.debug(

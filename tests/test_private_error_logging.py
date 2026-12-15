@@ -66,6 +66,39 @@ class BackendErrorPrivacyTests(unittest.TestCase):
         self.assert_private_exception(caught.exception,
             "Incomplete certificate response. Missing fields: certificate_arn, certificate_pem, private_key")
 
+
+    def test_discovery_debug_filters_untrusted_keys_and_type_values(self):
+        item = {"uuid": "synthetic-gate", "device_type": SECRET, "uuid_type": SECRET,
+                "product_type": {"private": SECRET}, SECRET: 1,
+                "devies_info": {SECRET: 2, "thing_id": SECRET}}
+        known = {"uuid": "second-gate", "device_type": "PS19001", "uuid_type": 1}
+        response = {"admin_devices": [item, known], "custom_info": {SECRET: SECRET}}
+        with patch.object(self.backend, "_request", return_value=response):
+            with self.assertLogs(self.backend.__name__, level="DEBUG") as logs:
+                devices = self.backend.get_devices("synthetic-token")
+        self.assertNotIn(SECRET, "\n".join(logs.output))
+        self.assertIn("PS19001", "\n".join(logs.output))
+        self.assertTrue(any(device.uuid == "synthetic-gate" for device in devices))
+        self.assertTrue(any(device.device_type == "PS19001" and device.pedestrian_supported
+                            for device in devices))
+
+    def test_unexpected_endpoint_region_is_not_logged(self):
+        for endpoint in (
+            self.backend.OFFICIAL_WBT_AWS_ENDPOINT,
+            f"test.iot.{SECRET}.amazonaws.com",
+        ):
+            with self.subTest(endpoint_matches=endpoint == self.backend.OFFICIAL_WBT_AWS_ENDPOINT):
+                response = {"endpoint": endpoint, "certificateArn": "synthetic-arn",
+                            "certificatePem": "synthetic-cert", "privateKey": "synthetic-key"}
+                with patch.object(self.backend, "_request", return_value=response):
+                    with self.assertLogs(self.backend.__name__, level="DEBUG") as logs:
+                        result = self.backend.create_user_certificate("synthetic-token")
+                self.assertEqual(result[0], endpoint)
+                self.assertNotIn(SECRET, "\n".join(logs.output))
+                self.assertIn("certificate_region=" + (
+                    "eu-central-1" if endpoint == self.backend.OFFICIAL_WBT_AWS_ENDPOINT else "None"
+                ), "\n".join(logs.output))
+
     def test_policy_wrapper_does_not_forward_arbitrary_error_text(self):
         for error in (self.backend.InvalidAuth(SECRET), self.backend.CannotConnect(SECRET)):
             with self.subTest(error_type=type(error).__name__):

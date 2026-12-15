@@ -56,6 +56,18 @@ async def _async_stop_client_safely(hass: HomeAssistant, client: PW200Client) ->
         _LOGGER.error("Could not stop Powertech client after setup failure")
 
 
+async def _async_periodic_shadow_refresh(hass: HomeAssistant, client: PW200Client, interval: int, *, sleep=asyncio.sleep) -> None:
+    """Keep refreshing after ordinary transient errors; cancellation still propagates."""
+    while True:
+        await sleep(max(15, interval))
+        if client.is_connected:
+            try:
+                await hass.async_add_executor_job(client.request_shadow)
+            except Exception:
+                # The underlying MQTT error may contain private topic metadata.
+                _LOGGER.warning("Powertech periodic shadow refresh failed")
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Powertech PW200."""
     try:
@@ -126,17 +138,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data[DOMAIN][entry.entry_id + "_remove_registry_listener"] = remove_registry_listener
     _sync_device_registry()
 
-    async def _periodic_shadow_refresh() -> None:
-        """Refresh the shadow periodically so idle-state metadata stays current."""
-        interval = int(entry.options.get(CONF_REFRESH_INTERVAL, DEFAULT_REFRESH_INTERVAL))
-        while True:
-            await asyncio.sleep(max(15, interval))
-            if client.is_connected:
-                await hass.async_add_executor_job(client.request_shadow)
-
+    interval = int(entry.options.get(CONF_REFRESH_INTERVAL, DEFAULT_REFRESH_INTERVAL))
     entry.async_create_background_task(
         hass,
-        _periodic_shadow_refresh(),
+        _async_periodic_shadow_refresh(hass, client, interval),
         f"{DOMAIN}_{entry.entry_id}_shadow_refresh",
     )
     entry.async_create_background_task(
