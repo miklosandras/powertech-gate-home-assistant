@@ -3,8 +3,8 @@
 PS19001 physical buttons, paired transmitters and automatic closure do not
 consistently publish position events. Its AWS shadow can also stay unchanged
 through movement. Polling the controller's legacy `READ STATUS` response
-supplies independent physical feedback, without requiring a Home Assistant
-command acknowledgement.
+supplies controller-reported feedback independent of a Home Assistant
+command acknowledgement, not an independent physical contact sensor.
 
 ## Scope and timing
 
@@ -59,8 +59,9 @@ is known. **Closed** (`off`) confirms closure from fresh controller feedback.
 It is **unknown** for zero-position-only feedback without a fresh CLOSED
 status and becomes **unavailable** on disconnection or expired feedback.
 
-Security conditions must require this sensor to be explicitly **off**; unknown
-or unavailable is not confirmation of closure. It uses the same cloud feedback,
+Treat only an explicit **off** state as the integration's reported closure;
+unknown or unavailable is not confirmation of closure. Do not rely on this
+sensor as a safety or security contact. It uses the same cloud feedback,
 polling delay and freshness bounds as the covers, rather than a new contact
 sensor. During motion, Open means not fully closed.
 
@@ -136,9 +137,9 @@ may count as polling responses without confirming physical state.
 This is a conservative local observation boundary, not request/response
 correlation: the protocol has no verified sequence, event timestamp or echoed
 request ID. An unmarked delayed reply received after a new read may still be
-out of order. Before merge or release, independently validate STOP behavior,
-interrupted and reversed cycles, and the actual ordering of zero-position
-events versus CLOSED status at the end of movement. Also verify entity
-availability, naming and automation
-conditions in a real Home Assistant installation. Offline fixtures and CI are not
-independent physical safety certification.
+out of order. The maintainer reported that 0.9.16-rc.1 worked well in their installation.
+That report does not establish independent validation of STOP behavior,
+interrupted and reversed cycles, or the actual ordering of zero-position
+events versus CLOSED status across devices. Verify entity availability, naming
+and automation conditions in your own Home Assistant installation. Offline
+fixtures and CI are not independent physical safety certification.
