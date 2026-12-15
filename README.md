@@ -6,6 +6,57 @@ AWS IoT gate controllers.
 > This project is community-developed and is not affiliated with or endorsed by
 > Powertech Automation.
 
+## Installation
+
+**Recommended: HACS (Home Assistant Community Store).** Powertech Gate is
+included in the [HACS default repository catalog](https://github.com/hacs/default/pull/10410).
+There is no need to add a custom repository.
+
+[**Open Powertech Gate in HACS**](https://my.home-assistant.io/redirect/hacs_repository/?owner=miklosandras&repository=powertech-gate-home-assistant)
+
+### Requirements
+
+- Home Assistant 2026.3 or newer
+- HACS installed and configured for the recommended installation method
+  ([HACS setup guide](https://www.hacs.xyz/docs/use/download/download/))
+- A compatible Powertech/EyeOpen account/device, or existing AWS IoT
+  certificate credentials for manual setup
+- Internet access from Home Assistant and the gate controller for the AWS IoT
+  cloud path
+
+### Install with HACS
+
+1. Open **HACS** from the Home Assistant sidebar.
+2. Search for **Powertech Gate (EyeOpen)**, or use the HACS link above.
+3. Open the integration and select **Download**. Choose the latest stable version.
+4. Restart Home Assistant.
+5. Go to **Settings → Devices & services → Add integration**.
+6. Search for **Powertech Gate (EyeOpen)** and follow the
+   [configuration instructions](#configuration).
+
+If the integration is not listed, clear the HACS search filters and allow the
+default repository list to refresh. See the [HACS dashboard guide](https://www.hacs.xyz/docs/use/repositories/dashboard/)
+for help.
+
+### Updating an existing HACS installation
+
+HACS provides updates for this integration. Back up Home Assistant before updating,
+install the available stable update through HACS or **Settings → System → Updates**,
+and restart Home Assistant. An existing installation that was originally added as
+a custom repository uses the same repository and integration domain; no removal,
+reinstallation or new configuration entry is needed just because the repository
+is now in the default catalog. Reconfigure only if required by a capability change
+or credential issue.
+
+### Manual installation (advanced fallback)
+
+If HACS is unavailable, download the source archive of the
+[latest stable release](https://github.com/miklosandras/powertech-gate-home-assistant/releases/latest).
+Extract and copy the `custom_components/powertech_gate` directory to
+`/config/custom_components/powertech_gate`. Restart Home Assistant, then add the
+integration via **Settings → Devices & services → Add integration**.
+Manual installations must be updated manually.
+
 ## 0.9.16
 
 The release candidate received positive maintainer feedback in a real Home Assistant
@@ -95,41 +146,6 @@ See the [0.9.14 release notes](https://github.com/miklosandras/powertech-gate-ho
 Other Powertech devices that expose the same AWS/WBT shadow schema may pass
 read-only validation and be added as experimental main-gate devices.
 Optional capabilities are not enabled until their behavior is verified.
-
-## Requirements
-
-- Home Assistant 2026.3 or newer
-- A compatible Powertech/EyeOpen account/device, or existing AWS IoT
-  certificate credentials for manual setup
-- Internet access from Home Assistant and the gate controller for the AWS IoT
-  cloud path
-
-## Installation
-
-### HACS custom repository
-
-1. Open HACS.
-2. Add this repository as a custom **Integration** repository.
-3. Install **Powertech Gate (EyeOpen)**.
-4. Restart Home Assistant.
-5. Go to **Settings → Devices & services → Add integration**.
-6. Search for **Powertech Gate (EyeOpen)**.
-
-### Manual installation
-
-Copy:
-
-```text
-custom_components/powertech_gate
-```
-
-to:
-
-```text
-/config/custom_components/powertech_gate
-```
-
-and restart Home Assistant.
 
 ## Configuration
 
