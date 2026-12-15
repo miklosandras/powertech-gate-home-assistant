@@ -687,6 +687,100 @@ async def test_reconfiguration_conflict_preserves_newer_data(hass, monkeypatch, 
     assert await hass.async_add_executor_job(candidate_removed, provision.pairs[0])
 
 
+
+@pytest.mark.parametrize("fail_first", [False, True])
+async def test_overlapping_reconfiguration_rejects_tentative_credentials(
+    hass, monkeypatch, tmp_path, fail_first,
+):
+    """A competing flow cannot adopt a pair that is still being activated."""
+    entry, _, transports = await setup_old_entry(hass, monkeypatch, tmp_path)
+    old_data, options = dict(entry.data), dict(entry.options)
+    old_pair = (old_data["cert_path"], old_data["key_path"])
+    login, _, provision, _, _ = install_account_fakes(
+        monkeypatch, tmp_path, existing=transports, fail_new_reload=fail_first,
+    )
+    result = await start_reconfigure(hass, entry)
+    assert result["step_id"] == "pin"
+    first_pair, = provision.pairs
+    ready, proceed = asyncio.Event(), asyncio.Event()
+    manager = hass.config_entries
+    original_reload = manager.async_reload
+    reloads = []
+
+    async def paused_reload(entry_id):
+        reloads.append(entry_id)
+        if len(reloads) == 1:
+            ready.set()
+            await proceed.wait()
+        return await original_reload(entry_id)
+
+    monkeypatch.setattr(manager, "async_reload", paused_reload)
+    first_task = asyncio.create_task(manager.flow.async_configure(
+        result["flow_id"], {"pin": SYNTHETIC_PIN},
+    ))
+    try:
+        await asyncio.wait_for(ready.wait(), timeout=10)
+        tentative = dict(entry.data)
+        assert (tentative["cert_path"], tentative["key_path"]) == first_pair
+
+        # Exercise another handler directly: this also covers overlap even
+        # on Core versions whose flow manager prevents duplicate UI flows.
+        competing = config_flow.PowertechPW200ConfigFlow()
+        competing.hass = hass
+        competing.handler = DOMAIN
+        competing.flow_id = "synthetic-competing-flow"
+        competing.context = {"source": SOURCE_RECONFIGURE, "entry_id": entry.entry_id}
+        login.reset_mock()
+        login.side_effect = backend.InvalidAuth("Synthetic rejected login")
+        blocked = await competing.async_step_reconfigure(LOGIN_INPUT)
+        login_calls = login.call_count
+
+        # Also exercise a contender already carrying validated synthetic
+        # credentials, independently of the early UI submission guard.
+        _, cert, key = await hass.async_add_executor_job(lambda: provision(
+            access_token=TOKEN,
+            device=backend.PowertechDevice(uuid=THING, endpoint=ENDPOINT, label="Gate"),
+            credentials_base_directory=competing._credentials_base(),
+        ))
+        second_pair = (cert, key)
+        competing_data = {**tentative, "cert_path": cert, "key_path": key}
+        conflict = await competing._async_apply_reconfiguration(
+            entry, tentative, competing_data, second_pair,
+        )
+        unchanged_while_pending = dict(entry.data) == tentative
+        reload_count_while_pending = len(reloads)
+    finally:
+        proceed.set()
+        first_result = await asyncio.wait_for(first_task, timeout=10)
+
+    await hass.async_block_till_done()
+    assert blocked["type"] == FlowResultType.ABORT
+    assert blocked["reason"] == "reconfigure_conflict"
+    assert login_calls == 0
+    assert conflict == "reconfigure_conflict"
+    assert unchanged_while_pending and reload_count_while_pending == 1
+    assert await hass.async_add_executor_job(candidate_removed, second_pair)
+    assert first_result["reason"] == (
+        "reconfigure_rolled_back" if fail_first else "reconfigure_successful"
+    )
+    assert entry.state is ConfigEntryState.LOADED and dict(entry.options) == options
+    active_pair = (entry.data["cert_path"], entry.data["key_path"])
+    assert active_pair == (old_pair if fail_first else first_pair)
+    assert await hass.async_add_executor_job(pair_exists, old_pair)
+    if fail_first:
+        assert await hass.async_add_executor_job(candidate_removed, first_pair)
+    else:
+        assert await hass.async_add_executor_job(pair_exists, first_pair)
+    assert all(not transport.rejected for transport in transports)
+
+    # The per-entry protection must be released after activation or rollback:
+    # a new attempt can reach login and get the normal authentication error.
+    retry = await competing.async_step_reconfigure(LOGIN_INPUT)
+    assert retry["type"] == FlowResultType.FORM
+    assert retry["errors"]["base"] == "invalid_auth"
+    assert login.call_count == 1
+
+
 async def test_cancelled_reconfiguration_request_finishes_rollback(hass, monkeypatch, tmp_path):
     """Cancellation of the PIN request must not abandon activation or recovery."""
     entry, _, transports = await setup_old_entry(hass, monkeypatch, tmp_path)
