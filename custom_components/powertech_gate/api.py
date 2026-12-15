@@ -712,6 +712,11 @@ class PW200Client:
                 "Powertech MQTT reconnected; reconnect_count=%d",
                 successful_connects - 1,
             )
+            # A late callback from the previous session must not restore
+            # availability with old physical observations or command hints.
+            self._invalidate_live_feedback(replace(
+                self.state, online=False, last_ack=None, legacy_ack_uncertain=True,
+            ))
 
         # Reconnects start with a new set of SUBACKs. Avoid accepting an
         # earlier connection's subscription readiness.
@@ -820,9 +825,11 @@ class PW200Client:
         self._last_disconnect_reason = safe_reason_code
         # Feedback from the previous connection cannot confirm physical
         # closure or an access mode after reconnecting.
-        self.state = replace(self.state, online=False)
-        if self.uses_access_mode_feedback or self.state.feedback_updated_at is not None:
-            self._invalidate_live_feedback()
+        # Keep passive protocol/PIN validation metadata for the final
+        # validation snapshot, but discard runtime feedback for every model.
+        self._invalidate_live_feedback(replace(
+            self.state, online=False, last_ack=None, legacy_ack_uncertain=True,
+        ))
         self._notify()
 
     def _on_message(
@@ -926,8 +933,9 @@ class PW200Client:
                 )
                 return
 
+            retained = getattr(msg, "retain", False)
             if self.uses_position_feedback and (
-                not 0 <= position <= 100 or getattr(msg, "retain", False)
+                not 0 <= position <= 100 or retained
             ):
                 # Retained values have no timestamp and cannot supersede a
                 # live observation or a just-acknowledged command.
@@ -947,6 +955,15 @@ class PW200Client:
                 # boundary; a later successful read is required for status.
                 with self._shadow_lock:
                     self._live_position_generation += 1
+            elif retained or getattr(msg, "dup", False):
+                # A replay cannot re-establish an endpoint after reconnect.
+                if position > 0 and (self.state.gate_state == STATE_CLOSED
+                                     or self.state.position == 0):
+                    self._invalidate_live_feedback(replace(
+                        self.state, last_ack=None, legacy_ack_uncertain=True,
+                    ))
+                    self._notify()
+                return
             if access_mode_feedback and position == 0 and self.physical_gate_closed is True:
                 # The zero corroborates a fresh CLOSED reply, but does not
                 # renew its timestamp or independently establish closure.
@@ -1086,9 +1103,11 @@ class PW200Client:
                     position_received = False
                     last_ack = None
                     legacy_ack_uncertain = True
-        elif not metadata_invalid and status_present and status_valid:
-            if not getattr(msg, "retain", False) and not getattr(msg, "dup", False):
-                legacy_ack_uncertain = False
+        elif (not metadata_invalid and status_present and status_valid
+              and not getattr(msg, "retain", False) and not getattr(msg, "dup", False)):
+            # Passive metadata may still be useful for protocol validation,
+            # but a replayed shadow cannot establish current gate feedback.
+            legacy_ack_uncertain = False
             if not (self.uses_access_mode_feedback and self.state.position_received):
                 gate_state = self.decode_gate_state(raw_status)
 
@@ -1099,6 +1118,19 @@ class PW200Client:
                 position = 0
             elif gate_state == STATE_OPEN and not preserve_position:
                 position = 100
+
+        elif (not metadata_invalid and status_present and status_valid
+              and not previous_access_mode_feedback
+              and gate_state == STATE_CLOSED
+              and self.decode_gate_state(raw_status) != STATE_CLOSED
+              and not (self.uses_position_feedback and position_received)):
+            # An adverse replay can withdraw a shadow-derived closure,
+            # but cannot establish a different endpoint.
+            gate_state = STATE_UNKNOWN
+            position = None
+            position_received = False
+            last_ack = None
+            legacy_ack_uncertain = True
 
         updated = replace(
             metadata,

@@ -305,6 +305,124 @@ class PositionFeedbackTests(unittest.TestCase):
             self.assertFalse(cls(self.client)._attr_entity_registry_enabled_default)
         self.assertTrue(getattr(self.position, "_attr_entity_registry_enabled_default", True))
 
+    def connect(self):
+        self.client._on_connect(
+            self.client._mqtt, None, None, types.SimpleNamespace(is_failure=False), None,
+        )
+
+    def test_reconnect_discards_legacy_observations_and_preserves_validation(self):
+        for model in ("PS20088D", "PS19001"):
+            with self.subTest(model=model):
+                self.setUp()
+                self.client.device_type = model
+                self.connect()
+                pin = "901234"
+                encoded_pin = ",".join(f"{(-ord(char) - 2 * (i % 2)) % 256:02x}"
+                                       for i, char in enumerate(pin))
+                receive(self.client, self.client._topic_shadow_ok, json.dumps({
+                    "state": {"reported": {
+                        "DEV INFO": f"P200,{model},V02", "UART VER": 2,
+                        "DEV STATUS": "00,00,00,00", "Connected": True,
+                        "WBT PIN": encoded_pin,
+                    }},
+                }))
+                receive(self.client, self.client._topic_position, "0")
+                receive(self.client, self.client._topic_cmd_tx, "ACK PED CLOSE")
+                self.assertTrue(self.full.is_closed)
+                self.assertTrue(self.pedestrian.is_closed)
+                self.assertEqual(self.position.native_value, 0)
+                validation = self.client.shadow_validation_result()
+                self.assertTrue(validation[0])
+                self.assertEqual(validation[2], pin)
+                self.client._on_disconnect(None, None, None, "test", None)
+                self.assertFalse(self.full.available)
+                self.assertIsNone(self.client.state.position)
+                self.assertIsNone(self.client.state.last_ack)
+                self.assertEqual(self.client.state.gate_state, api.STATE_UNKNOWN)
+                self.assertEqual(self.client.shadow_validation_result(), validation)
+                # Even a late observation delivered while disconnected must
+                # not be presented as current when CONNACK restores availability.
+                self.shadow("00,00,00,00")
+                receive(self.client, self.client._topic_position, "0")
+                self.connect()
+                self.assertTrue(self.full.available)
+                self.assertIsNone(self.full.is_closed)
+                self.assertIsNone(self.pedestrian.is_closed)
+                self.assertIsNone(self.position.native_value)
+                for retained, duplicate in ((True, False), (False, True)):
+                    for topic, payload in (
+                        (self.client._topic_shadow_ok, json.dumps({
+                            "state": {"reported": {"DEV STATUS": "00,00,00,00"}},
+                        })),
+                        (self.client._topic_position, "0"),
+                        (self.client._topic_cmd_tx, "ACK PED CLOSE"),
+                    ):
+                        self.client._on_message(None, None, types.SimpleNamespace(
+                            topic=topic, payload=payload.encode(),
+                            retain=retained, dup=duplicate,
+                        ))
+                    self.assertIsNone(self.full.is_closed)
+                    self.assertIsNone(self.pedestrian.is_closed)
+                    self.assertIsNone(self.position.native_value)
+                self.assertEqual(self.client.shadow_validation_result(), validation)
+                receive(self.client, self.client._topic_shadow_ok, json.dumps({
+                    "state": {"reported": {"Connected": True}},
+                }))
+                self.assertIsNone(self.full.is_closed)
+                self.shadow("00,00,00,80")
+                receive(self.client, self.client._topic_position, "100")
+                self.assertFalse(self.full.is_closed)
+                self.assertFalse(self.pedestrian.is_closed)
+                self.assertEqual(self.position.native_value, 100)
+                # Invalid PIN evidence must still survive teardown as invalid,
+                # rather than being treated as an absent PIN.
+                receive(self.client, self.client._topic_shadow_ok, json.dumps({
+                    "state": {"reported": {"WBT PIN": None}},
+                }))
+                self.client._on_disconnect(None, None, None, "test", None)
+                self.connect()
+                invalid = self.client.shadow_validation_result()
+                self.assertFalse(invalid[0])
+                self.assertTrue(invalid[1]["pin_invalid"])
+                self.assertIsNone(invalid[2])
+                self.assertEqual(self.client._mqtt.published, [])
+
+    def test_legacy_replays_may_withdraw_but_not_establish_closure(self):
+        self.client.device_type = "PS20088D"
+        self.connect()
+        for retained, duplicate in ((True, False), (False, True)):
+            for topic, payload in (
+                (self.client._topic_shadow_ok, json.dumps({
+                    "state": {"reported": {"DEV STATUS": "00,00,00,80"}},
+                })),
+                (self.client._topic_position, "40"),
+            ):
+                self.shadow("00,00,00,00")
+                receive(self.client, self.client._topic_cmd_tx, "ACK PED CLOSE")
+                self.assertTrue(self.full.is_closed)
+                self.assertTrue(self.pedestrian.is_closed)
+                self.client._on_message(None, None, types.SimpleNamespace(
+                    topic=topic, payload=payload.encode(),
+                    retain=retained, dup=duplicate,
+                ))
+                self.assertIsNone(self.full.is_closed)
+                self.assertIsNone(self.pedestrian.is_closed)
+                self.assertIsNone(self.position.native_value)
+                self.assertIsNone(self.client.state.last_ack)
+        self.assertEqual(self.client._mqtt.published, [])
+
+    def test_new_connack_without_disconnect_discards_legacy_observations(self):
+        self.client.device_type = "PS20088D"
+        self.connect()
+        self.shadow("00,00,00,00")
+        receive(self.client, self.client._topic_position, "0")
+        receive(self.client, self.client._topic_cmd_tx, "ACK PED CLOSE")
+        self.connect()
+        self.assertIsNone(self.full.is_closed)
+        self.assertIsNone(self.pedestrian.is_closed)
+        self.assertIsNone(self.position.native_value)
+        self.assertIsNone(self.client.state.last_ack)
+
     def test_disconnect_makes_both_covers_and_sensor_unavailable(self):
         self.client._connected.set()
         receive(self.client, self.client._topic_position, "40")

@@ -389,3 +389,58 @@ async def test_ack_privacy_keeps_independent_closure_boundary(hass, monkeypatch,
     assert not transport.rejected
     assert all("PRIVATE_" not in record.getMessage() for record in caplog.records
                if record.name == api.__name__)
+
+
+async def test_legacy_reconnect_requires_new_feedback(hass, monkeypatch):
+    """Actual entities lose cached endpoints on disconnect and reconnect."""
+    _, client, (transport,) = await setup_test_gate(
+        hass, monkeypatch, {"device_type": "PS20088D"},
+    )
+    await connect(hass, transport)
+    registry = er.async_get(hass)
+    ids = (
+        registry.async_get_entity_id("cover", DOMAIN, f"{THING}_gate"),
+        registry.async_get_entity_id("cover", DOMAIN, f"{THING}_pedestrian_gate"),
+        registry.async_get_entity_id("sensor", DOMAIN, f"{THING}_position"),
+    )
+    assert all(ids)
+
+    def assert_states(expected):
+        assert [hass.states.get(entity_id).state for entity_id in ids] == expected
+
+    async def report(topic, payload, *, retained=False, duplicate=False):
+        message = SimpleNamespace(
+            topic=topic, payload=payload.encode(), retain=retained, dup=duplicate,
+        )
+        await hass.async_add_executor_job(transport.on_message, transport, None, message)
+        await hass.async_block_till_done()
+
+    closed = json.dumps({"state": {"reported": {
+        "DEV INFO": "P200,PS20088D,V02", "UART VER": 2,
+        "DEV STATUS": "00,00,00,00",
+    }}})
+    await report(client._topic_shadow_ok, closed)
+    await report(client._topic_position, "0")
+    await report(client._topic_cmd_tx, "ACK PED CLOSE")
+    assert_states(["closed", "closed", "0"])
+    validation = await hass.async_add_executor_job(client.shadow_validation_result)
+    assert validation[0]
+    await hass.async_add_executor_job(transport.on_disconnect, transport, None, None, 0)
+    await hass.async_block_till_done()
+    assert_states(["unavailable", "unavailable", "unavailable"])
+    assert await hass.async_add_executor_job(client.shadow_validation_result) == validation
+
+    await connect(hass, transport)
+    assert_states(["unknown", "unknown", "unknown"])
+    for retained, duplicate in ((True, False), (False, True)):
+        await report(client._topic_shadow_ok, closed, retained=retained, duplicate=duplicate)
+        await report(client._topic_position, "0", retained=retained, duplicate=duplicate)
+        await report(client._topic_cmd_tx, "ACK PED CLOSE", retained=retained, duplicate=duplicate)
+        assert_states(["unknown", "unknown", "unknown"])
+    await report(client._topic_shadow_ok, json.dumps({"state": {"reported": {"Connected": True}}}))
+    assert_states(["unknown", "unknown", "unknown"])
+    await report(client._topic_shadow_ok, closed)
+    await report(client._topic_position, "0")
+    assert_states(["closed", "closed", "0"])
+    assert not transport.rejected
+    assert all(topic.endswith("/shadow/get") for topic, _ in transport.publishes)
