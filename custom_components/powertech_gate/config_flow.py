@@ -60,6 +60,9 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+# Keep activation ownership separate from integration runtime data, which is
+# removed during config-entry reload/unload.
+_ACTIVE_RECONFIGURATIONS = f"{DOMAIN}.active_reconfigurations"
 
 
 def _device_fingerprint(value: object) -> str:
@@ -222,9 +225,14 @@ class PowertechPW200ConfigFlow(
             )
             return reloaded and entry.state is expected_state
 
-        if not has_data(original_data):
+        # Checking the snapshot alone is insufficient: another activation can
+        # temporarily expose its new entry data before its reload has succeeded.
+        # Claim ownership before any await and retain it through rollback.
+        active = self.hass.data.setdefault(_ACTIVE_RECONFIGURATIONS, set())
+        if entry.entry_id in active or not has_data(original_data):
             await self._async_discard_candidate(*candidate)
             return "reconfigure_conflict"
+        active.add(entry.entry_id)
 
         try:
             manager.async_update_entry(entry, data=data)
@@ -250,6 +258,8 @@ class PowertechPW200ConfigFlow(
             if has_data(data):
                 manager.async_update_entry(entry, data=original_data)
             raise
+        finally:
+            active.discard(entry.entry_id)
 
     async def _async_finish_reconfiguration(
         self, entry: config_entries.ConfigEntry, original_data: dict[str, Any] | None,
@@ -618,6 +628,8 @@ class PowertechPW200ConfigFlow(
         errors: dict[str, str] = {}
 
         if user_input is not None:
+            if entry.entry_id in self.hass.data.get(_ACTIVE_RECONFIGURATIONS, ()):
+                return self.async_abort(reason="reconfigure_conflict")
             original_data = dict(entry.data)
             try:
                 access_token = await self.hass.async_add_executor_job(
