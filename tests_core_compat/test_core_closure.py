@@ -2,6 +2,7 @@
 
 from tests_core.test_core_closure import (
     test_delayed_status_does_not_replace_newer_position,
+    test_immediate_status_waits_for_publish_result,
     test_legacy_ack_attributes_and_uncertainty,
     test_legacy_reconnect_requires_new_feedback,
     test_invalid_position_never_establishes_legacy_endpoint,
@@ -15,6 +16,7 @@ from tests_core.test_core_closure import (
 
 __all__ = [
     "test_delayed_status_does_not_replace_newer_position",
+    "test_immediate_status_waits_for_publish_result",
     "test_legacy_ack_attributes_and_uncertainty",
     "test_legacy_reconnect_requires_new_feedback",
     "test_invalid_position_never_establishes_legacy_endpoint",

@@ -95,6 +95,49 @@ async def test_delayed_status_does_not_replace_newer_position(hass, monkeypatch)
     assert_states(["closed", "closed", "off", "0"])
     assert not transport.rejected
 
+
+@pytest.mark.parametrize("outcome", ["success", "failed_publish", "new_position", "duplicate"])
+async def test_immediate_status_waits_for_publish_result(hass, monkeypatch, outcome):
+    """A reply during publish is provisional and cannot replace a newer event."""
+    _, client, (transport,) = await setup_test_gate(hass, monkeypatch)
+    await connect(hass, transport)
+    await discover_uart(hass, transport)
+    registry = er.async_get(hass)
+    gate_state = registry.async_get_entity_id("binary_sensor", DOMAIN, f"{THING}_physical_gate_closed")
+    assert gate_state
+    await receive(hass, transport, f"{THING}/position", "0")
+    assert hass.states.get(gate_state).state == "unknown"
+    original_publish = transport.publish
+
+    def immediate_reply(topic, payload, qos):
+        published = original_publish(topic, payload, qos)
+        transport.on_message(transport, None, SimpleNamespace(
+            topic=f"{THING}/wbt01Tx", payload=b"ACK STATUS:PED CLOSED,0",
+            retain=False, dup=outcome == "duplicate",
+        ))
+        assert client.physical_gate_closed is None
+        if outcome == "new_position":
+            transport.on_message(transport, None, SimpleNamespace(
+                topic=f"{THING}/position", payload=b"40", retain=False, dup=False,
+            ))
+        if outcome == "failed_publish":
+            return SimpleNamespace(rc=1)
+        return published
+
+    with monkeypatch.context() as mp:
+        mp.setattr(transport, "publish", immediate_reply)
+        assert await hass.async_add_executor_job(client.request_fresh_system_status) == (
+            outcome != "failed_publish"
+        )
+    await hass.async_block_till_done()
+    assert hass.states.get(gate_state).state == {
+        "success": "off", "failed_publish": "unknown", "new_position": "on", "duplicate": "unknown",
+    }[outcome]
+    if outcome == "new_position":
+        assert client.state.position == 40
+    assert not transport.rejected
+
+
 async def test_invalid_reported_metadata_withdraws_closure_until_new_read(hass, monkeypatch, caplog):
     """Invalid model/UART reports must not enable legacy closure or fresh polling."""
     async def pause_background_poll(self, executor):

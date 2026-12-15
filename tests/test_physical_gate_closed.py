@@ -433,6 +433,71 @@ class PhysicalGateClosedTests(unittest.TestCase):
         self.status("PED CLOSED", 0)
         self.assertFalse(self.entity.is_on)
 
+
+    def test_immediate_status_is_committed_only_after_successful_publish(self):
+        for outcome in ("success", "failure", "exception"):
+            with self.subTest(outcome=outcome):
+                self.setUp()
+                receive(self.client, self.client._topic_position, "0")
+                self.client._shadow_subscription_status["command_ack"] = True
+                self.client._mqtt.publish_rc = int(outcome == "failure")
+                publish = self.client._mqtt.publish
+                before = self.client.system_status_generation
+
+                def immediate(*args, **kwargs):
+                    self.status("PED CLOSED", 0)
+                    self.assertIsNone(self.entity.is_on)
+                    if outcome == "exception":
+                        raise OSError("synthetic publish failure")
+                    return publish(*args, **kwargs)
+
+                with patch.object(self.client._mqtt, "publish", side_effect=immediate):
+                    if outcome == "exception":
+                        with self.assertRaises(OSError):
+                            self.client.request_fresh_system_status()
+                    else:
+                        self.assertEqual(self.client.request_fresh_system_status(), outcome == "success")
+                self.assertEqual(self.client.system_status_generation, before + 1)
+                if outcome == "success":
+                    self.assertIs(self.entity.is_on, False)
+                else:
+                    self.assertIsNone(self.entity.is_on)
+                    self.status("PED CLOSED", 0)
+                    self.assertIsNone(self.entity.is_on)
+                self.client._mqtt.publish_rc = 0
+                self.request_status()
+                self.status("PED CLOSED", 0)
+                self.assertIs(self.entity.is_on, False)
+
+    def test_immediate_status_cannot_survive_intervening_observation(self):
+        for change in ("position", "disconnect", "invalid_metadata", "duplicate"):
+            with self.subTest(change=change):
+                self.setUp()
+                receive(self.client, self.client._topic_position, "0")
+                self.client._shadow_subscription_status["command_ack"] = True
+                publish = self.client._mqtt.publish
+
+                def immediate(*args, **kwargs):
+                    self.client._on_message(None, None, types.SimpleNamespace(
+                        topic=self.client._topic_cmd_tx, payload=b"ACK STATUS:PED CLOSED,0",
+                        retain=False, dup=change == "duplicate",
+                    ))
+                    if change == "position":
+                        receive(self.client, self.client._topic_position, "40")
+                    elif change == "disconnect":
+                        self.reconnect()
+                    elif change == "invalid_metadata":
+                        receive(self.client, self.client._topic_shadow_ok,
+                                json.dumps({"state": {"reported": {"UART VER": None}}}))
+                    return publish(*args, **kwargs)
+
+                with patch.object(self.client._mqtt, "publish", side_effect=immediate):
+                    self.assertTrue(self.client.request_fresh_system_status())
+                self.assertIsNot(self.entity.is_on, False)
+                if change == "position":
+                    self.assertEqual(self.client.state.position, 40)
+                    self.assertTrue(self.entity.is_on)
+
     def test_uncorrelated_adverse_status_revokes_confirmed_closure(self):
         self.status("PED CLOSED", 0)
         receive(self.client, self.client._topic_position, "0")

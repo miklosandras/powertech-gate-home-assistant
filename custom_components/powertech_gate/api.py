@@ -183,6 +183,8 @@ class PW200Client:
         self._system_status_generation = 0
         self._live_position_generation = 0
         self._status_read_position_generation = 0
+        self._status_publish_generation: int | None = None
+        self._status_publish_reply: dict | None = None
         self._listeners: set[Callable[[], None]] = set()
         self._connected = threading.Event()
         self._last_disconnect_reason: str | None = None
@@ -192,7 +194,9 @@ class PW200Client:
         self._shadow_subscribed = threading.Event()
         self._shadow_subscription_status: dict[str, bool] = {}
         self._pending_subscriptions: dict[int, str] = {}
-        self._shadow_lock = threading.Lock()
+        # Serialise message-state changes with completion of a status publish.
+        # Never hold this lock while calling Paho publish.
+        self._shadow_lock = threading.RLock()
         self._shadow_get_requests = 0
         self._shadow_get_accepted = 0
         self._shadow_get_rejected = 0
@@ -618,15 +622,34 @@ class PW200Client:
                 return False
             if self._shadow_subscription_status.get("command_ack") is not True:
                 return False
+            if self._status_publish_generation is not None:
+                return False
             position_generation = self._live_position_generation
-        info = self._mqtt.publish(
-            self._topic_cmd_rx, payload=f"c=READ STATUS;src={self.source_id}", qos=0,
-        )
-        if info.rc != mqtt.MQTT_ERR_SUCCESS:
-            return False
-        with self._shadow_lock:
-            self._status_read_position_generation = position_generation
-        return True
+            self._status_publish_generation = position_generation
+            self._status_publish_reply = None
+
+        published = False
+        try:
+            info = self._mqtt.publish(
+                self._topic_cmd_rx, payload=f"c=READ STATUS;src={self.source_id}", qos=0,
+            )
+            published = info.rc == mqtt.MQTT_ERR_SUCCESS
+            return published
+        finally:
+            # The network thread can deliver a status before publish returns.
+            # Commit it only after success, and only if no intervening
+            # observation/scope transition invalidated the read boundary.
+            with self._shadow_lock:
+                reply = self._status_publish_reply
+                self._status_publish_generation = None
+                self._status_publish_reply = None
+                if published:
+                    self._status_read_position_generation = position_generation
+                    if (reply is not None and
+                            self._live_position_generation == position_generation
+                            and self.uses_access_mode_feedback and self.is_connected):
+                        self._apply_live_status(reply)
+                        self._notify()
 
     def open_gate(self) -> None:
         self._publish_command("FULL OPEN")
@@ -847,6 +870,13 @@ class PW200Client:
         userdata,
         msg,
     ) -> None:
+        # The Paho callback and the executor completing a status publish can
+        # run concurrently. Keep their state updates ordered, without holding
+        # the lock across any MQTT operation.
+        with self._shadow_lock:
+            self._process_message(msg)
+
+    def _process_message(self, msg) -> None:
         payload = msg.payload.decode(
             "utf-8",
             errors="replace",
@@ -881,12 +911,18 @@ class PW200Client:
                             )
                         if not duplicate and read_after_position:
                             self._apply_live_status(parsed)
-                        elif (self.physical_gate_closed is True
-                              and not (parsed["status"].rsplit(" ", 1)[-1] == "CLOSED"
-                                       and parsed["status_position"] <= 5)):
-                            # An uncorrelated adverse observation may revoke
-                            # closure, but cannot establish a new direction.
-                            self._invalidate_live_feedback()
+                        else:
+                            if (not duplicate
+                                    and self._status_publish_generation == self._live_position_generation):
+                                # A fast reply is provisional until the publish
+                                # result is known. A later observation invalidates it.
+                                self._status_publish_reply = parsed
+                            if (self.physical_gate_closed is True
+                                    and not (parsed["status"].rsplit(" ", 1)[-1] == "CLOSED"
+                                             and parsed["status_position"] <= 5)):
+                                # An uncorrelated adverse observation may revoke
+                                # closure, but cannot establish a new direction.
+                                self._invalidate_live_feedback()
                 else:
                     with self._shadow_lock:
                         self._system_status_generation += 1
