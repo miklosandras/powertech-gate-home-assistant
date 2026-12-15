@@ -69,6 +69,25 @@ class PhysicalGateClosedTests(unittest.TestCase):
             self.assertIsNone(self.entity.is_on)
         self.assertEqual(self.client._mqtt.published, [])
 
+    def test_invalid_position_does_not_change_live_read_boundary_or_freshness(self):
+        invalid = ("-1", "101", "+0", "-0", "0_0", "００", "0000", "0%%", "0 %")
+        with patch.object(api.time, "monotonic", return_value=100):
+            self.status("PED CLOSED", 0)
+        before = self.client.state
+        generation = self.client._live_position_generation
+        with patch.object(api.time, "monotonic", return_value=159):
+            for payload in invalid:
+                receive(self.client, self.client._topic_position, payload)
+                self.assertEqual(self.client.state, before)
+                self.assertEqual(self.client._live_position_generation, generation)
+                self.assertFalse(self.entity.is_on)
+        with patch.object(api.time, "monotonic", return_value=161):
+            self.assertIsNone(self.entity.is_on)
+            receive(self.client, self.client._topic_position, "0%")
+            self.assertIsNone(self.entity.is_on)
+            self.assertEqual(self.client.state.position, 0)
+        self.assertEqual(self.client._mqtt.published, [])
+
     def test_no_feedback_or_command_ack_does_not_confirm_closure(self):
         self.assertFalse(self.entity.available)
         self.assertIsNone(self.entity.is_on)

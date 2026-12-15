@@ -5,6 +5,8 @@ import json
 import logging
 from types import SimpleNamespace
 
+import pytest
+
 from homeassistant.helpers import entity_registry as er
 
 from custom_components.powertech_gate import api
