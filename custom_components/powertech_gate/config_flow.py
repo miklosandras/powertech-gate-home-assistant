@@ -63,6 +63,7 @@ _LOGGER = logging.getLogger(__name__)
 # Keep activation ownership separate from integration runtime data, which is
 # removed during config-entry reload/unload.
 _ACTIVE_RECONFIGURATIONS = f"{DOMAIN}.active_reconfigurations"
+_RUNTIME_READY_TIMEOUT = 15.0
 
 
 def _device_fingerprint(value: object) -> str:
@@ -203,6 +204,19 @@ class PowertechPW200ConfigFlow(
         self._pending_credentials = None
         return result
 
+    async def _async_wait_for_runtime_ready(self, entry: config_entries.ConfigEntry) -> bool:
+        """Bound initial broker/subscription readiness after a successful reload."""
+        try:
+            async with asyncio.timeout(_RUNTIME_READY_TIMEOUT):
+                while entry.state is config_entries.ConfigEntryState.LOADED:
+                    client = self.hass.data.get(DOMAIN, {}).get(entry.entry_id)
+                    if isinstance(client, PW200Client) and client.runtime_mqtt_ready:
+                        return True
+                    await asyncio.sleep(0.1)
+        except TimeoutError:
+            _LOGGER.warning("Powertech MQTT readiness not confirmed after credential reload")
+        return False
+
     async def _async_apply_reconfiguration(
         self, entry: config_entries.ConfigEntry, original_data: dict[str, Any],
         data: dict[str, Any], candidate: tuple[str, str],
@@ -223,7 +237,12 @@ class PowertechPW200ConfigFlow(
                 config_entries.ConfigEntryState.NOT_LOADED if entry.disabled_by
                 else config_entries.ConfigEntryState.LOADED
             )
-            return reloaded and entry.state is expected_state
+            if not reloaded or entry.state is not expected_state:
+                return False
+            # A disabled entry intentionally has no live runtime.
+            if entry.disabled_by:
+                return True
+            return await self._async_wait_for_runtime_ready(entry)
 
         # Checking the snapshot alone is insufficient: another activation can
         # temporarily expose its new entry data before its reload has succeeded.

@@ -23,7 +23,10 @@ class RSDiagnosticCleanupTests(unittest.TestCase):
             self.assertNotIn(name, self.source)
 
     def test_ack_processing_retained(self):
-        handler = ast.get_source_segment(self.source, self.methods["_on_message"])
+        callback = ast.get_source_segment(self.source, self.methods["_on_message"])
+        self.assertIn("self._process_message(msg)", callback)
+        self.assertIn("with self._shadow_lock:", callback)
+        handler = ast.get_source_segment(self.source, self.methods["_process_message"])
         self.assertIn("self._topic_cmd_tx", handler)
         self.assertNotIn("last_ack=payload", handler)
         self.assertIn("last_ack=accepted_ack", handler)

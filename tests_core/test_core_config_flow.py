@@ -81,6 +81,7 @@ def install_account_fakes(
     pin_value=ENCODED_PIN,
     fail_new_reload=False, old_reload_failures=0, reload_error=ssl.SSLError,
     device_ids=(THING,), fail_new_reload_for=(),
+    runtime_handshake="ready", old_handshake="ready",
 ):
     """Use real discovery and candidate shadow parsing without any external I/O."""
     # The official newer Core fixture may reuse its config directory. Give
@@ -162,6 +163,23 @@ def install_account_fakes(
                     raise reload_error("Synthetic runtime reload failure")
             return super().connect(host, port, keepalive)
 
+        def loop_start(self):
+            super().loop_start()
+            if isinstance(self, CandidateMQTT) or not old_pairs:
+                return
+            handshake = old_handshake if self.credentials in old_pairs else runtime_handshake
+            if handshake == "no_connack":
+                return
+            self.on_connect(self, None, None, SimpleNamespace(
+                is_failure=handshake == "rejected", value=5 if handshake == "rejected" else 0,
+            ))
+            if handshake == "rejected":
+                return
+            for mid, topic in enumerate(self.subscriptions, 1):
+                if handshake == "missing_suback" and topic.endswith("/shadow/get/rejected"):
+                    continue
+                self.on_subscribe(self, None, mid, [0])
+
     class CandidateMQTT(CredentialMQTT):
         """A validation session accepts only the read-only shadow GET."""
 
@@ -185,8 +203,8 @@ def install_account_fakes(
             return result
 
     def create_transport(*args, **kwargs):
-        # Subsequent instances are loaded entries, kept disconnected unless
-        # a test explicitly simulates the connection.
+        # Subsequent instances are loaded entries. Reconfiguration fixtures
+        # simulate initial readiness or a controlled handshake failure.
         cls = (
             CandidateMQTT if len(transports) < first_candidate + len(device_ids)
             else CredentialMQTT
@@ -511,6 +529,88 @@ async def test_reconfigure_without_pin_reloads_after_valid_shadow(hass, monkeypa
     assert transports[2].credentials == pair
     assert await hass.async_add_executor_job(read_pair, old_pair) == (OLD_CERTIFICATE, OLD_KEY)
     assert await hass.async_add_executor_job(read_pair, pair) == (NEW_CERTIFICATE, NEW_KEY)
+
+
+
+@pytest.mark.parametrize("handshake", ["no_connack", "rejected", "missing_suback"])
+async def test_runtime_handshake_failure_rolls_back_even_when_loaded(
+    hass, monkeypatch, tmp_path, handshake,
+):
+    """Core LOADED alone is not evidence that the new MQTT session is ready."""
+    entry, _, transports = await setup_old_entry(hass, monkeypatch, tmp_path)
+    data, options = dict(entry.data), dict(entry.options)
+    old_pair = (data["cert_path"], data["key_path"])
+    _, _, provision, _, _ = install_account_fakes(
+        monkeypatch, tmp_path, existing=transports, pin=False, runtime_handshake=handshake,
+    )
+    monkeypatch.setattr(config_flow, "_RUNTIME_READY_TIMEOUT", 0.05)
+    result = await start_reconfigure(hass, entry)
+    assert result["type"] == FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_rolled_back"
+    await hass.async_block_till_done()
+    assert dict(entry.data) == data and dict(entry.options) == options
+    assert entry.state is ConfigEntryState.LOADED
+    assert hass.data[DOMAIN][entry.entry_id].runtime_mqtt_ready
+    assert len(transports) == 4 and transports[2].started and transports[2].stopped
+    assert transports[3].credentials == old_pair and transports[3].started
+    assert await hass.async_add_executor_job(candidate_removed, provision.pairs[0])
+    assert await hass.async_add_executor_job(pair_exists, old_pair)
+    assert all(not transport.rejected for transport in transports)
+
+
+async def test_unconfirmed_rollback_handshake_retains_both_pairs(hass, monkeypatch, tmp_path):
+    """A loaded but disconnected rollback cannot justify deleting the candidate."""
+    entry, _, transports = await setup_old_entry(hass, monkeypatch, tmp_path)
+    data = dict(entry.data)
+    old_pair = (data["cert_path"], data["key_path"])
+    _, _, provision, _, _ = install_account_fakes(
+        monkeypatch, tmp_path, existing=transports, pin=False,
+        runtime_handshake="no_connack", old_handshake="no_connack",
+    )
+    monkeypatch.setattr(config_flow, "_RUNTIME_READY_TIMEOUT", 0.05)
+    result = await start_reconfigure(hass, entry)
+    assert result["reason"] == "reconfigure_rollback_failed"
+    await hass.async_block_till_done()
+    assert dict(entry.data) == data
+    assert entry.state is ConfigEntryState.LOADED
+    assert not hass.data[DOMAIN][entry.entry_id].runtime_mqtt_ready
+    assert await hass.async_add_executor_job(pair_exists, old_pair)
+    assert await hass.async_add_executor_job(pair_exists, provision.pairs[0])
+    assert all(not transport.rejected for transport in transports)
+
+
+async def test_delayed_runtime_suback_completes_activation(hass, monkeypatch, tmp_path):
+    """The transaction waits for the broker and both response subscriptions."""
+    entry, _, transports = await setup_old_entry(hass, monkeypatch, tmp_path)
+    _, _, provision, _, _ = install_account_fakes(
+        monkeypatch, tmp_path, existing=transports, pin=False,
+        runtime_handshake="missing_suback",
+    )
+    monkeypatch.setattr(config_flow, "_RUNTIME_READY_TIMEOUT", 2.0)
+    task = asyncio.create_task(start_reconfigure(hass, entry))
+    async def await_loaded():
+        while len(transports) < 3 or entry.state is not ConfigEntryState.LOADED or not transports[2].started:
+            await asyncio.sleep(0.01)
+    try:
+        await asyncio.wait_for(await_loaded(), timeout=1.5)
+        assert not task.done()
+        runtime = transports[2]
+        client = hass.data[DOMAIN][entry.entry_id]
+        assert client.is_connected and not client.runtime_mqtt_ready
+        mid = next(index for index, topic in enumerate(runtime.subscriptions, 1)
+                   if topic.endswith("/shadow/get/rejected"))
+        await hass.async_add_executor_job(runtime.on_subscribe, runtime, None, mid, [0])
+        result = await asyncio.wait_for(task, timeout=2.0)
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await hass.async_block_till_done()
+    assert result["reason"] == "reconfigure_successful"
+    assert client.runtime_mqtt_ready
+    assert (entry.data["cert_path"], entry.data["key_path"]) == provision.pairs[0]
+    assert len(transports) == 3 and not runtime.stopped
+    assert all(not transport.rejected for transport in transports)
 
 
 @pytest.mark.parametrize("pin", [True, False])
