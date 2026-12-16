@@ -106,14 +106,34 @@ Automatic gate control is enabled only when the device returns both
 
 No OPEN/CLOSE/STOP/PED command is sent during compatibility validation.
 
-### Confirmed models
+### Supported models
 
-| Backend model | Runtime model | Main gate | Stop | Position | Pedestrian |
-| --- | --- | --- | --- | --- | --- |
-| PS20088 | PS20088D | ✅ | ✅ | ✅ | ✅ |
+The following table separates the reference hardware from community-reported
+support. A check mark means that the feature has been reported working; it
+does not certify every firmware or hardware variant. A dash means the feature
+has not been separately confirmed, not that it is unsupported.
 
-The confirmed reference device reports a `DEV INFO` value compatible with
-`P190U,PS20088D,V02`.
+| Backend model | Runtime model | Main gate | Stop | Position | Pedestrian | Evidence |
+| --- | --- | --- | --- | --- | --- | --- |
+| PS20088 | PS20088D | ✅ | ✅ | ✅ | ✅ | Reference hardware |
+| PS17066 | PS17066C | ✅ | ✅ | — | ✅ | [Issue #1](https://github.com/miklosandras/powertech-gate-home-assistant/issues/1), [issue #2](https://github.com/miklosandras/powertech-gate-home-assistant/issues/2) |
+| PS19001 | PS19001 | ✅ | — | Raw travel (UART 1) | ✅ | [PR #7](https://github.com/miklosandras/powertech-gate-home-assistant/pull/7), [PR #8](https://github.com/miklosandras/powertech-gate-home-assistant/pull/8) |
+
+- **PS20088 / PS20088D:** the confirmed reference device reported
+  `DEV INFO: P190U,PS20088D,V02`.
+- **PS17066 / PS17066C:** community diagnostics reported
+  `DEV INFO: P500BU,PS17066C,V05`, firmware `2.0`, UART `1`, successful
+  protocol/PIN validation and pedestrian support in EyeOpen. Main-gate
+  open/stop/close were confirmed in issue #1. After 0.9.14, the tester
+  [confirmed the requested pedestrian open/close and entity state tests worked](https://github.com/miklosandras/powertech-gate-home-assistant/issues/1#issuecomment-6335448409).
+  The same reporter [confirmed the startup fix in 0.9.15](https://github.com/miklosandras/powertech-gate-home-assistant/issues/2#issuecomment-6401945791).
+  Live position accuracy was not separately confirmed.
+- **PS19001 / UART 1:** community reports establish pedestrian opening/closing
+  and full opening, and the development feedback logic was tested with paired
+  transmitters and automatic closure. The model recognition and feedback
+  improvements are included in 0.9.16. Position is a single raw controller
+  travel value, not separate leaf positions. STOP and interrupted/reversed
+  cycles remain unverified. See [PS19001 feedback notes](PS19001_FEEDBACK.md).
 
 ### Additional known models
 
@@ -125,21 +145,12 @@ The confirmed reference device reports a `DEV INFO` value compatible with
 - This family has been reported by the community as a PSA500-class controller.
   Broader community verification is still ongoing.
 
-### PS17066 / PS17066C pedestrian support (0.9.14)
+### Refreshing model capabilities
 
-Version 0.9.14 adds `PS17066` (backend model) and `PS17066C` (runtime model)
-to the pedestrian-capable model registry. Community diagnostics reported
-`DEV INFO: P500BU,PS17066C,V05`, firmware `2.0`, UART version `1`,
-successful protocol and PIN validation, and pedestrian/partial-open support in
-the official EyeOpen app.
-
-After updating and restarting Home Assistant, run **Reconfigure** on the
-Powertech Gate integration to refresh the saved `pedestrian_supported` flag.
-The **Pedestrian gate** entity should then appear. Test gate movement only
-with the gate area clear. Pedestrian closing uses the existing `FULL CLOSE`
-behavior.
-
-See the [0.9.14 release notes](https://github.com/miklosandras/powertech-gate-home-assistant/releases/tag/0.9.14).
+For an existing entry that does not expose a supported pedestrian cover, update
+the integration, restart Home Assistant and run **Reconfigure** to refresh the
+stored `pedestrian_supported` flag. Back up Home Assistant before reconfiguration.
+Pedestrian closing uses the existing `FULL CLOSE` behavior.
 
 ### Experimental models
 
