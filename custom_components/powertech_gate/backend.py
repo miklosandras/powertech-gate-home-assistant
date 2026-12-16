@@ -13,8 +13,10 @@ from dataclasses import dataclass
 import hashlib
 import logging
 import json
+import re
 import os
 from pathlib import Path
+import tempfile
 import urllib.error
 import urllib.request
 
@@ -103,14 +105,14 @@ def _request(
 
             try:
                 result = json.loads(raw)
-            except json.JSONDecodeError as err:
+            except json.JSONDecodeError:
                 raise CannotConnect(
-                    f"Invalid JSON returned by {path}"
-                ) from err
+                    "Invalid JSON returned by Powertech backend"
+                ) from None
 
             if not isinstance(result, dict):
                 raise CannotConnect(
-                    f"Unexpected JSON type returned by {path}"
+                    "Unexpected JSON type returned by Powertech backend"
                 )
 
             return result
@@ -124,14 +126,15 @@ def _request(
             pass
 
         if err.code in (401, 403):
-            raise InvalidAuth("Powertech authentication failed") from err
+            raise InvalidAuth("Powertech authentication failed") from None
 
         raise CannotConnect(
             f"Powertech backend HTTP error {err.code}"
-        ) from err
+        ) from None
 
-    except (urllib.error.URLError, TimeoutError, OSError) as err:
-        raise CannotConnect(str(err)) from err
+    except (urllib.error.URLError, TimeoutError, OSError):
+        # The original exception can contain a URL, credentials or local paths.
+        raise CannotConnect("Powertech backend request failed") from None
 
 
 def login(username: str, password: str) -> str:
@@ -157,17 +160,10 @@ def login(username: str, password: str) -> str:
 
 
 def _endpoint_region(endpoint: object) -> str | None:
-    """Extract only the AWS region label from an IoT endpoint for diagnostics."""
-    if not isinstance(endpoint, str):
-        return None
-    marker = ".iot."
-    suffix = ".amazonaws.com"
-    if marker not in endpoint or not endpoint.endswith(suffix):
-        return None
-    try:
-        return endpoint.split(marker, 1)[1].removesuffix(suffix) or None
-    except (AttributeError, IndexError):
-        return None
+    """Expose only the known fleet region, never arbitrary endpoint text."""
+    if isinstance(endpoint, str) and endpoint.endswith(".iot.eu-central-1.amazonaws.com"):
+        return "eu-central-1"
+    return None
 
 
 def _fingerprint(value: object) -> str | None:
@@ -273,6 +269,29 @@ def _iter_candidate_device_items(item: dict):
     yield from _iter_nested_device_items(item.get("devies_info"))
 
 
+# Only fixed schema keys may appear in logs. JSON object keys may themselves
+# be identifiers or user-supplied data (including those in custom_info).
+_DISCOVERY_LOG_KEYS = frozenset({
+    "uuid", "UID", "uid", "device_uuid", "uuid_type", "uuidType", "UUIDType",
+    "devies_type", "devices_type", "device_type", "deviceType",
+    "product_type", "productType", "iot_endpoint", "awsEndpoint", "aws_endpoint",
+    "endpoint", "bt_mac_address", "btMacAddress", "pin_code", "pinCode",
+    "admin_user", "adminUser", "organization", "devies_info", "thing", "thing_name",
+    "thingName", "thing_id", "thingId", "aws_thing", "awsThing", "aws_thing_name",
+    "awsThingName", "iot_thing", "iotThing", "iot_thing_name", "iotThingName",
+    "client_id", "clientId", "device_id", "deviceId",
+})
+
+
+def _safe_discovery_type(value: object) -> str | int | None:
+    """Retain bounded model-shaped identifiers or small numeric type codes."""
+    if type(value) is int and 0 <= value <= 255:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"(?:PS[0-9]{5}[A-Z]{0,2}|WBT[0-9]{2})", value):
+        return value
+    return None
+
+
 def _redact_device_for_debug(item: dict) -> dict:
     """Return only non-secret device discovery metadata for logs."""
     if not isinstance(item, dict):
@@ -280,7 +299,7 @@ def _redact_device_for_debug(item: dict) -> dict:
 
     embedded = _decode_embedded_device_info(item.get("devies_info"))
     if isinstance(embedded, dict):
-        embedded_keys = sorted(embedded.keys())
+        embedded_keys = sorted(_DISCOVERY_LOG_KEYS.intersection(embedded))
         embedded_items = 1
         embedded_identifier_candidates = _identifier_candidates_for_debug(
             embedded
@@ -292,6 +311,7 @@ def _redact_device_for_debug(item: dict) -> dict:
                 for child in embedded
                 if isinstance(child, dict)
                 for key in child.keys()
+                if key in _DISCOVERY_LOG_KEYS
             }
         )
         embedded_items = sum(isinstance(child, dict) for child in embedded)
@@ -310,7 +330,8 @@ def _redact_device_for_debug(item: dict) -> dict:
         embedded_identifier_candidates = []
 
     return {
-        "keys": sorted(item.keys()),
+        "keys": sorted(_DISCOVERY_LOG_KEYS.intersection(item)),
+        "unknown_key_count": len(set(item) - _DISCOVERY_LOG_KEYS),
         "uuid_fingerprint": _fingerprint(
             item.get("uuid")
             or item.get("UID")
@@ -318,21 +339,11 @@ def _redact_device_for_debug(item: dict) -> dict:
             or item.get("device_uuid")
         ),
         "identifier_candidates": _identifier_candidates_for_debug(item),
-        "uuid_type": (
-            item.get("uuid_type")
-            or item.get("uuidType")
-            or item.get("UUIDType")
-        ),
-        "device_type": (
-            item.get("devies_type")
-            or item.get("devices_type")
-            or item.get("device_type")
-            or item.get("deviceType")
-        ),
-        "product_type": (
-            item.get("product_type")
-            or item.get("productType")
-        ),
+        "uuid_type": _safe_discovery_type(_device_value(item, "uuid_type", "uuidType", "UUIDType")),
+        "device_type": _safe_discovery_type(_device_value(
+            item, "devies_type", "devices_type", "device_type", "deviceType",
+        )),
+        "product_type": _safe_discovery_type(_device_value(item, "product_type", "productType")),
         "has_iot_endpoint": bool(
             item.get("iot_endpoint")
             or item.get("awsEndpoint")
@@ -456,8 +467,8 @@ def get_devices(access_token: str) -> list[PowertechDevice]:
     if custom_info is not None:
         if isinstance(custom_info, dict):
             _LOGGER.debug(
-                "Powertech discovery custom_info keys=%s",
-                sorted(custom_info.keys()),
+                "Powertech discovery custom_info key_count=%d",
+                len(custom_info),
             )
         elif isinstance(custom_info, list):
             _LOGGER.debug(
@@ -629,18 +640,16 @@ def create_user_certificate(
         "private_key_pem",
     )
 
-    if not all(
-        (
-            endpoint,
-            certificate_arn,
-            certificate_pem,
-            private_key,
-        )
-    ):
-        safe_keys = ", ".join(sorted(response.keys()))
+    missing = [name for name, value in (
+        ("endpoint", endpoint),
+        ("certificate_arn", certificate_arn),
+        ("certificate_pem", certificate_pem),
+        ("private_key", private_key),
+    ) if not value]
+    if missing:
+        # Only fixed field names are safe; response keys are untrusted.
         raise CertificateProvisionError(
-            "Incomplete certificate response. "
-            f"Received fields: {safe_keys}"
+            f"Incomplete certificate response. Missing fields: {', '.join(missing)}"
         )
 
     endpoint_text = str(endpoint)
@@ -680,8 +689,35 @@ def attach_policy(
             },
             authorization=f"Bearer {access_token}",
         )
-    except (InvalidAuth, CannotConnect) as err:
-        raise PolicyAttachError(str(err)) from err
+    except (InvalidAuth, CannotConnect):
+        raise PolicyAttachError("Powertech AWS policy attach failed") from None
+
+
+def discard_candidate_credentials(
+    base_directory: str,
+    cert_path: str,
+    key_path: str,
+) -> None:
+    """Remove only the two files in a generated candidate directory."""
+    certificate = Path(cert_path)
+    key = Path(key_path)
+    target = certificate.parent
+    if (
+        target.parent != Path(base_directory)
+        or not target.name.startswith("candidate-")
+        or certificate.name != "client.crt.pem"
+        or key != target / "client.key.pem"
+        or target.is_symlink()
+    ):
+        raise ValueError("Not an owned Powertech credential candidate")
+
+    # Never recursively remove directories or follow a symlink to a file.
+    certificate.unlink(missing_ok=True)
+    key.unlink(missing_ok=True)
+    try:
+        target.rmdir()
+    except FileNotFoundError:
+        pass
 
 
 def save_credentials(
@@ -691,32 +727,27 @@ def save_credentials(
     certificate_pem: str,
     private_key: str,
 ) -> tuple[str, str]:
-    """Save certificate/key under the HA config directory."""
-    target = Path(base_directory) / uuid
-    target.mkdir(parents=True, exist_ok=True)
-
-    try:
-        os.chmod(target, 0o700)
-    except OSError:
-        pass
-
+    """Write a new private pair without modifying any existing credentials."""
+    base = Path(base_directory)
+    base.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # mkdtemp creates a private, unique directory (0700). The identifier is
+    # hashed rather than used as a filesystem path.
+    target = Path(tempfile.mkdtemp(prefix=f"candidate-{_fingerprint(uuid)}-", dir=base))
     cert_path = target / "client.crt.pem"
     key_path = target / "client.key.pem"
 
-    cert_path.write_text(
-        certificate_pem.strip() + "\n",
-        encoding="utf-8",
-    )
-    key_path.write_text(
-        private_key.strip() + "\n",
-        encoding="utf-8",
-    )
-
     try:
-        os.chmod(cert_path, 0o600)
-        os.chmod(key_path, 0o600)
-    except OSError:
-        pass
+        for path, pem in ((cert_path, certificate_pem), (key_path, private_key)):
+            # Exclusive creation with private permissions from the first write.
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(pem.strip() + "\n")
+    except BaseException:
+        try:
+            discard_candidate_credentials(base_directory, str(cert_path), str(key_path))
+        except (OSError, ValueError):
+            _LOGGER.warning("Could not clean incomplete Powertech credential candidate")
+        raise
 
     return str(cert_path), str(key_path)
 

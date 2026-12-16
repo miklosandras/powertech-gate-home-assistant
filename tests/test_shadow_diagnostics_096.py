@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import types
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -152,6 +153,119 @@ class ShadowDiagnosticsTests(unittest.TestCase):
         self.assertTrue(capabilities['dev_status'])
         self.assertEqual(self.client._shadow_get_accepted, 1)
 
+    def test_status_decoder_rejects_non_byte_tokens(self):
+        invalid = (None, True, 0, [], {}, "", "00,00,00", "00,00,00,100",
+                   "00,00,100,00", "00,00,-100,00", "00,00,+0,00",
+                   "00,00,0x0,00", "00,00,0_0,00", "00,00,０,00",
+                   "00,00,00,00,", "00,00,00,00,100",
+                   "00,00,00,00,PRIVATE_INVALID_STATUS")
+        for value in invalid:
+            with self.subTest(value=value):
+                self.assertEqual(api.PW200Client.decode_gate_state(value), api.STATE_UNKNOWN)
+        for value, expected in (
+            ("00,00,00,00", api.STATE_CLOSED),
+            ("00,00,00,80", api.STATE_OPEN),
+            ("0, a, 40, 0", api.STATE_CLOSING),
+            ("00,00,50,80,00,00,00,00,00", api.STATE_PARTIAL_OPENING),
+            ("80,00,00,00", api.STATE_FACTORY),
+            ("00,00,30,00", api.STATE_PARTIAL_OPEN),
+            ("00,00,60,80", api.STATE_STOPPED),
+            ("00,00,40,80", api.STATE_OPENING),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(api.PW200Client.decode_gate_state(value), expected)
+
+    def test_only_valid_status_enables_passive_validation(self):
+        self.client._connected.set()
+        def shadow(reported):
+            self.client._on_message(self.mqtt, None, types.SimpleNamespace(
+                topic=self.client._topic_shadow_ok,
+                payload=json.dumps({"state": {"reported": reported}}).encode(),
+            ))
+
+        shadow({"DEV INFO": "P190,PS20088D,V02", "DEV STATUS": "00,00,00,80"})
+        self.assertTrue(self.client.wait_for_shadow_capabilities(0.01)[0])
+        shadow({"Connected": True})
+        self.assertTrue(self.client.wait_for_shadow_capabilities(0.01)[0])
+
+        for value in ("00,00,100,00", "PRIVATE_INVALID_STATUS", "", None, False, []):
+            with self.subTest(value=value):
+                with self.assertLogs(api.__name__, level="DEBUG") as captured:
+                    shadow({"DEV STATUS": value})
+                self.assertIsNone(self.client.state.raw_status)
+                self.assertTrue(any(record.levelname == "WARNING" for record in captured.records))
+                self.assertNotIn("PRIVATE_", " ".join(captured.output))
+                with patch.object(api.time, "monotonic", side_effect=[100., 101., 102., 131.]):
+                    with patch.object(api.time, "sleep"), self.assertLogs(api.__name__, level="WARNING"):
+                        valid, capabilities = self.client.wait_for_shadow_capabilities(0.01)
+                self.assertFalse(valid)
+                self.assertFalse(capabilities["dev_status"])
+                shadow({"Connected": False})
+                self.assertFalse(self.client._shadow_capabilities()["dev_status"])
+                shadow({"DEV STATUS": "00,00,00,80"})
+                self.assertTrue(self.client.wait_for_shadow_capabilities(0.01)[0])
+        self.assertEqual(self.mqtt.published, [])
+
+    def test_pin_decoder_accepts_only_six_hex_bytes_for_ascii_digits(self):
+        pin = "901234"
+        encoded = ",".join(f"{(-ord(char) - 2 * (i % 2)) % 256:02x}"
+                           for i, char in enumerate(pin))
+        first, rest = encoded.split(",", 1)
+        valid = (encoded, encoded.upper(), " " + encoded.replace(",", ", ") + " ")
+        for value in valid:
+            self.assertEqual(api.PW200Client.decode_wbt_pin(value), pin)
+        invalid = (None, True, [], {}, 0, "", "00,00,00,00,00,00",
+                   encoded + ",00", first + "," + rest.rsplit(",", 1)[0],
+                   "1" + first + "," + rest, "+" + first + "," + rest,
+                   "0x" + first + "," + rest, first[0] + "_" + first[1] + "," + rest,
+                   "PRIVATE_PIN_PAYLOAD")
+        for value in invalid:
+            with self.subTest(value=value):
+                self.assertIsNone(api.PW200Client.decode_wbt_pin(value))
+
+    def test_invalid_pin_report_never_becomes_missing_pin(self):
+        self.client._connected.set()
+        pin = "901234"
+        encoded = ",".join(f"{(-ord(char) - 2 * (i % 2)) % 256:02x}"
+                           for i, char in enumerate(pin))
+
+        def shadow(reported):
+            self.client._on_message(self.mqtt, None, types.SimpleNamespace(
+                topic=self.client._topic_shadow_ok,
+                payload=json.dumps({"state": {"reported": reported}}).encode(),
+            ))
+
+        def check_rejected():
+            with patch.object(api.time, "monotonic", side_effect=[100., 101., 102., 131.]):
+                with patch.object(api.time, "sleep"), self.assertLogs(api.__name__, level="WARNING"):
+                    valid, capabilities = self.client.wait_for_shadow_capabilities(0.01)
+            self.assertFalse(valid)
+            self.assertTrue(capabilities["pin_invalid"])
+            self.assertFalse(capabilities["pin_verification"])
+            self.assertIsNone(self.client.decoded_pin)
+
+        shadow({"DEV INFO": "P190,PS20088D,V02", "DEV STATUS": "00,00,00,80"})
+        self.assertTrue(self.client.wait_for_shadow_capabilities(0.01)[0])
+        self.assertIsNone(self.client.decoded_pin)
+        for value in (None, [], False, "", "PRIVATE_PIN_PAYLOAD", "00,00,00,00,00,00"):
+            with self.subTest(value=value):
+                with self.assertLogs(api.__name__, level="DEBUG") as captured:
+                    shadow({"WBT PIN": value})
+                self.assertTrue(any(record.levelname == "WARNING" for record in captured.records))
+                self.assertNotIn("PRIVATE_", " ".join(captured.output))
+                check_rejected()
+                shadow({"Connected": True})
+                check_rejected()
+                shadow({"WBT PIN": encoded})
+                self.assertEqual(self.client.decoded_pin, pin)
+                valid, capabilities = self.client.wait_for_shadow_capabilities(0.01)
+                self.assertTrue(valid)
+                self.assertTrue(capabilities["pin_verification"])
+                self.assertFalse(capabilities["pin_invalid"])
+                shadow({"Connected": False})
+                self.assertEqual(self.client.decoded_pin, pin)
+        self.assertEqual(self.mqtt.published, [])
+
     def test_get_rejected_logs_only_numeric_code(self):
         msg = types.SimpleNamespace(
             topic=self.client._topic_shadow_err,
@@ -162,6 +276,99 @@ class ShadowDiagnosticsTests(unittest.TestCase):
         self.assertIn('code=403', captured.output[0])
         self.assertNotIn('SECRET_RESPONSE_DO_NOT_LOG', captured.output[0])
         self.assertEqual(self.client._shadow_get_rejected, 1)
+
+    def test_invalid_shadow_envelopes_leave_existing_state_untouched(self):
+        self.connect()
+        self.client.device_type = "PS19001"
+        self.client.status_feedback_enabled = True
+        self.client._on_message(self.mqtt, None, types.SimpleNamespace(
+            topic=self.client._topic_shadow_ok,
+            payload=json.dumps({"state": {"reported": {
+                "DEV INFO": "P190,PS19001,V02", "UART VER": 1,
+                "DEV STATUS": "00,00,00,80", "Connected": True,
+            }}}).encode(),
+        ))
+        self.client._on_message(self.mqtt, None, types.SimpleNamespace(
+            topic=self.client._topic_cmd_tx, payload=b"ACK STATUS:FULL OPENED,100",
+        ))
+        self.assertEqual(self.client.state.position, 100)
+        self.assertTrue(self.client.live_feedback_available)
+        state = self.client.state
+        pin = self.client.decoded_pin
+        notifications = []
+        remove = self.client.add_listener(lambda: notifications.append(True))
+        self.addCleanup(remove)
+        invalid = (None, [], 42, True, "PRIVATE_ROOT", {"state": None},
+                   {"state": []}, {"state": "PRIVATE_STATE"},
+                   {"state": {"reported": None}}, {"state": {"reported": []}},
+                   {"state": {"reported": "PRIVATE_REPORTED"}})
+        for topic in (self.client._topic_shadow_ok, self.client._topic_shadow_update):
+            for index, envelope in enumerate(invalid):
+                with self.subTest(topic=topic, index=index):
+                    with self.assertLogs(api.__name__, level="WARNING") as captured:
+                        self.client._on_message(self.mqtt, None, types.SimpleNamespace(
+                            topic=topic, payload=json.dumps(envelope).encode(),
+                        ))
+                    self.assertEqual(len(captured.records), 1)
+                    self.assertIn("Invalid Powertech shadow structure", captured.output[0])
+                    self.assertNotIn("PRIVATE_", captured.output[0])
+                    self.assertIs(self.client.state, state)
+                    self.assertEqual(self.client.decoded_pin, pin)
+                    self.assertEqual(notifications, [])
+                    self.assertTrue(self.client.live_feedback_available)
+                    self.assertEqual(self.mqtt.published, [])
+        # The counters represent deliveries on the accepted GET topic, not
+        # successfully parsed or validated feedback.
+        self.assertEqual(self.client._shadow_get_accepted, 1 + len(invalid))
+
+    def test_shadow_without_reported_state_is_a_noop(self):
+        state = self.client.state
+        notifications = []
+        remove = self.client.add_listener(lambda: notifications.append(True))
+        self.addCleanup(remove)
+        for topic in (self.client._topic_shadow_ok, self.client._topic_shadow_update):
+            for envelope in ({}, {"state": {}},
+                             {"state": {"desired": {"DEV STATUS": "00,00,00,00"}}}):
+                with self.subTest(topic=topic, envelope=envelope):
+                    with self.assertNoLogs(api.__name__, level="WARNING"):
+                        self.client._on_message(self.mqtt, None, types.SimpleNamespace(
+                            topic=topic, payload=json.dumps(envelope).encode(),
+                        ))
+                    self.assertIs(self.client.state, state)
+                    self.assertEqual(notifications, [])
+                    self.assertFalse(self.client._shadow_capabilities()["dev_status"])
+        self.assertEqual(self.mqtt.published, [])
+
+    def test_shadow_json_parser_limits_do_not_escape_callback(self):
+        depth = max(3000, sys.getrecursionlimit() + 20)
+        payloads = [b"PRIVATE_INVALID_JSON", b"[" * depth + b"]" * depth]
+        digit_limit = sys.get_int_max_str_digits()
+        if digit_limit:
+            payloads.append(b'{"code":' + b"9" * (digit_limit + 1) + b"}")
+        state = self.client.state
+        for topic in (self.client._topic_shadow_ok, self.client._topic_shadow_update,
+                      self.client._topic_shadow_err):
+            for index, payload in enumerate(payloads):
+                with self.subTest(topic=topic, index=index):
+                    with self.assertLogs(api.__name__, level="WARNING") as captured:
+                        self.client._on_message(self.mqtt, None, types.SimpleNamespace(
+                            topic=topic, payload=payload,
+                        ))
+                    self.assertEqual(len(captured.records), 1)
+                    expected = ("Powertech shadow request rejected; code=None"
+                                if topic == self.client._topic_shadow_err
+                                else "Invalid Powertech shadow JSON")
+                    if index == 1 and topic != self.client._topic_shadow_err:
+                        self.assertTrue(any(message in captured.output[0] for message in (
+                            expected, "Invalid Powertech shadow structure",
+                        )))
+                    else:
+                        self.assertIn(expected, captured.output[0])
+                    self.assertNotIn("PRIVATE_", captured.output[0])
+                    self.assertIs(self.client.state, state)
+        self.assertEqual(self.client._shadow_get_rejected, len(payloads))
+        self.assertEqual(self.client._shadow_get_accepted, len(payloads))
+        self.assertEqual(self.mqtt.published, [])
 
     def test_reconnect_requires_new_subacks(self):
         self.connect()

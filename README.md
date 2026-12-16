@@ -6,6 +6,67 @@ AWS IoT gate controllers.
 > This project is community-developed and is not affiliated with or endorsed by
 > Powertech Automation.
 
+## Installation
+
+**Recommended: HACS (Home Assistant Community Store).** Powertech Gate is
+included in the [HACS default repository catalog](https://github.com/hacs/default/pull/10410).
+There is no need to add a custom repository.
+
+[**Open Powertech Gate in HACS**](https://my.home-assistant.io/redirect/hacs_repository/?owner=miklosandras&repository=powertech-gate-home-assistant)
+
+### Requirements
+
+- Home Assistant 2026.3 or newer
+- HACS installed and configured for the recommended installation method
+  ([HACS setup guide](https://www.hacs.xyz/docs/use/download/download/))
+- A compatible Powertech/EyeOpen account/device, or existing AWS IoT
+  certificate credentials for manual setup
+- Internet access from Home Assistant and the gate controller for the AWS IoT
+  cloud path
+
+### Install with HACS
+
+1. Open **HACS** from the Home Assistant sidebar.
+2. Search for **Powertech Gate (EyeOpen)**, or use the HACS link above.
+3. Open the integration and select **Download**. Choose the latest stable version.
+4. Restart Home Assistant.
+5. Go to **Settings → Devices & services → Add integration**.
+6. Search for **Powertech Gate (EyeOpen)** and follow the
+   [configuration instructions](#configuration).
+
+If the integration is not listed, clear the HACS search filters and allow the
+default repository list to refresh. See the [HACS dashboard guide](https://www.hacs.xyz/docs/use/repositories/dashboard/)
+for help.
+
+### Updating an existing HACS installation
+
+HACS provides updates for this integration. Back up Home Assistant before updating,
+install the available stable update through HACS or **Settings → System → Updates**,
+and restart Home Assistant. An existing installation that was originally added as
+a custom repository uses the same repository and integration domain; no removal,
+reinstallation or new configuration entry is needed just because the repository
+is now in the default catalog. Reconfigure only if required by a capability change
+or credential issue.
+
+### Manual installation (advanced fallback)
+
+If HACS is unavailable, download the source archive of the
+[latest stable release](https://github.com/miklosandras/powertech-gate-home-assistant/releases/latest).
+Extract and copy the `custom_components/powertech_gate` directory to
+`/config/custom_components/powertech_gate`. Restart Home Assistant, then add the
+integration via **Settings → Devices & services → Add integration**.
+Manual installations must be updated manually.
+
+## 0.9.16
+
+The release candidate received positive maintainer feedback in a real Home Assistant
+installation. The stable release promotes the same integration code, with version
+and documentation changes only. See [the changelog](CHANGELOG.md) and
+[PS19001 feedback notes](PS19001_FEEDBACK.md) for limitations and recovery.
+Make a private Home Assistant backup before updating or reconfiguring.
+The whole-gate binary sensor is controller/cloud-derived, not an independent
+safety/security contact. Unknown or unavailable does not confirm closure.
+
 ## Features
 
 - UI-based setup
@@ -45,24 +106,34 @@ Automatic gate control is enabled only when the device returns both
 
 No OPEN/CLOSE/STOP/PED command is sent during compatibility validation.
 
-### Confirmed models
+### Supported models
 
-| Backend model | Runtime model | Main gate | Stop | Position | Pedestrian |
-| --- | --- | --- | --- | --- | --- |
-| PS20088 | PS20088D | ✅ | ✅ | ✅ | ✅ |
-| PS17066 | PS17066C | ✅ | ✅ | ✅ | ✅ |
+The following table separates the reference hardware from community-reported
+support. A check mark means that the feature has been reported working; it
+does not certify every firmware or hardware variant. A dash means the feature
+has not been separately confirmed, not that it is unsupported.
 
-The confirmed reference device reports a `DEV INFO` value compatible with
-`P190U,PS20088D,V02`.
+| Backend model | Runtime model | Main gate | Stop | Position | Pedestrian | Evidence |
+| --- | --- | --- | --- | --- | --- | --- |
+| PS20088 | PS20088D | ✅ | ✅ | ✅ | ✅ | Reference hardware |
+| PS17066 | PS17066C | ✅ | ✅ | — | ✅ | [Issue #1](https://github.com/miklosandras/powertech-gate-home-assistant/issues/1), [issue #2](https://github.com/miklosandras/powertech-gate-home-assistant/issues/2) |
+| PS19001 | PS19001 | ✅ | — | Raw travel (UART 1) | ✅ | [PR #7](https://github.com/miklosandras/powertech-gate-home-assistant/pull/7), [PR #8](https://github.com/miklosandras/powertech-gate-home-assistant/pull/8) |
 
-Community confirmation for `PS17066` / `PS17066C`: main-gate open,
-close and stop were reported working, and after the 0.9.14 pedestrian-capability
-update, all requested features were confirmed working in Home Assistant
-([model report and follow-up](https://github.com/miklosandras/powertech-gate-home-assistant/issues/1#issuecomment-6335448409)).
-Redacted diagnostics confirm account setup, protocol and PIN validation,
-a connected controller and `DEV INFO: P500BU,PS17066C,V05` (firmware `2.0`,
-UART `1`).
-
+- **PS20088 / PS20088D:** the confirmed reference device reported
+  `DEV INFO: P190U,PS20088D,V02`.
+- **PS17066 / PS17066C:** community diagnostics reported
+  `DEV INFO: P500BU,PS17066C,V05`, firmware `2.0`, UART `1`, successful
+  protocol/PIN validation and pedestrian support in EyeOpen. Main-gate
+  open/stop/close were confirmed in issue #1. After 0.9.14, the tester
+  [confirmed the requested pedestrian open/close and entity state tests worked](https://github.com/miklosandras/powertech-gate-home-assistant/issues/1#issuecomment-6335448409).
+  The same reporter [confirmed the startup fix in 0.9.15](https://github.com/miklosandras/powertech-gate-home-assistant/issues/2#issuecomment-6401945791).
+  Live position accuracy was not separately confirmed.
+- **PS19001 / UART 1:** community reports establish pedestrian opening/closing
+  and full opening, and the development feedback logic was tested with paired
+  transmitters and automatic closure. The model recognition and feedback
+  improvements are included in 0.9.16. Position is a single raw controller
+  travel value, not separate leaf positions. STOP and interrupted/reversed
+  cycles remain unverified. See [PS19001 feedback notes](PS19001_FEEDBACK.md).
 
 ### Additional known models
 
@@ -74,62 +145,18 @@ UART `1`).
 - This family has been reported by the community as a PSA500-class controller.
   Broader community verification is still ongoing.
 
-### PS17066 / PS17066C pedestrian support (0.9.14)
+### Refreshing model capabilities
 
-Version 0.9.14 adds `PS17066` (backend model) and `PS17066C` (runtime model)
-to the pedestrian-capable model registry. Community diagnostics reported
-`DEV INFO: P500BU,PS17066C,V05`, firmware `2.0`, UART version `1`,
-successful protocol and PIN validation, and pedestrian/partial-open support in
-the official EyeOpen app.
-
-After updating and restarting Home Assistant, run **Reconfigure** on the
-Powertech Gate integration to refresh the saved `pedestrian_supported` flag.
-The **Pedestrian gate** entity should then appear. Test gate movement only
-with the gate area clear. Pedestrian closing uses the existing `FULL CLOSE`
-behavior.
-
-See the [0.9.14 release notes](https://github.com/miklosandras/powertech-gate-home-assistant/releases/tag/0.9.14).
+For an existing entry that does not expose a supported pedestrian cover, update
+the integration, restart Home Assistant and run **Reconfigure** to refresh the
+stored `pedestrian_supported` flag. Back up Home Assistant before reconfiguration.
+Pedestrian closing uses the existing `FULL CLOSE` behavior.
 
 ### Experimental models
 
 Other Powertech devices that expose the same AWS/WBT shadow schema may pass
 read-only validation and be added as experimental main-gate devices.
 Optional capabilities are not enabled until their behavior is verified.
-
-## Requirements
-
-- Home Assistant 2026.3 or newer
-- A compatible Powertech/EyeOpen account/device, or existing AWS IoT
-  certificate credentials for manual setup
-- Internet access from Home Assistant and the gate controller for the AWS IoT
-  cloud path
-
-## Installation
-
-### HACS custom repository
-
-1. Open HACS.
-2. Add this repository as a custom **Integration** repository.
-3. Install **Powertech Gate (EyeOpen)**.
-4. Restart Home Assistant.
-5. Go to **Settings → Devices & services → Add integration**.
-6. Search for **Powertech Gate (EyeOpen)**.
-
-### Manual installation
-
-Copy:
-
-```text
-custom_components/powertech_gate
-```
-
-to:
-
-```text
-/config/custom_components/powertech_gate
-```
-
-and restart Home Assistant.
 
 ## Configuration
 
@@ -164,12 +191,17 @@ A confirmed PS20088-family device exposes:
 
 - **Gate** cover
 - **Pedestrian gate** cover
-- **IP address** diagnostic sensor
-- **Wi-Fi MAC** diagnostic sensor
+- **IP address** diagnostic sensor (disabled by default for new entities)
+- **Wi-Fi MAC** diagnostic sensor (disabled by default for new entities)
 
 Known pedestrian-capable PS20040/PS20040D and PS17066/PS17066C devices should
 also expose the **Pedestrian gate** cover after updating and running
 **Reconfigure** so the stored capability flags are refreshed.
+
+PS19001 with UART 1 also exposes **Gate state**, independent of the two access
+mode covers. Off indicates fresh controller-derived closure evidence; on means
+not closed, and unknown/unavailable is not confirmation of closure. Do not rely
+on it for safety or security decisions. See [PS19001 feedback notes](PS19001_FEEDBACK.md).
 
 The device registry also receives runtime metadata such as model and firmware
 after the AWS IoT shadow is received.
@@ -194,7 +226,18 @@ Use Home Assistant's **Reconfigure** action to sign in again, verify the gate
 PIN and provision a fresh AWS IoT client certificate for the configured gate.
 
 After a model-capability update, running **Reconfigure** is also required to
-refresh stored capability flags such as `pedestrian_supported`.
+refresh stored capability flags such as `pedestrian_supported`. Otherwise,
+reconfiguration is not required merely to update the integration.
+
+New credentials are staged separately from the existing files. After passive
+validation and any required PIN check, activation waits up to 15 seconds for
+MQTT connection and shadow response subscriptions (unless the entry is disabled).
+A failed activation attempts to restore the previous configuration; both pairs
+are retained when the save, restoration or runtime readiness is uncertain.
+A slow broker can therefore trigger rollback. Make a private, recoverable backup
+before reconfiguration. Do not delete retained pairs or revoke cloud certificates
+as a recovery shortcut. Local restoration does not guarantee cloud authorization.
+See the [changelog](CHANGELOG.md) for recovery limitations.
 
 ## Diagnostics
 

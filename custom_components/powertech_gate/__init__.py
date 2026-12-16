@@ -29,7 +29,7 @@ from .const import (
 )
 from .device import format_mac
 
-PLATFORMS = [Platform.COVER, Platform.SENSOR]
+PLATFORMS = [Platform.COVER, Platform.SENSOR, Platform.BINARY_SENSOR]
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -53,34 +53,49 @@ async def _async_stop_client_safely(hass: HomeAssistant, client: PW200Client) ->
     try:
         await hass.async_add_executor_job(client.stop)
     except Exception:
-        _LOGGER.exception("Could not stop Powertech client after setup failure")
+        _LOGGER.error("Could not stop Powertech client after setup failure")
+
+
+async def _async_periodic_shadow_refresh(hass: HomeAssistant, client: PW200Client, interval: int, *, sleep=asyncio.sleep) -> None:
+    """Keep refreshing after ordinary transient errors; cancellation still propagates."""
+    while True:
+        await sleep(max(15, interval))
+        if client.is_connected:
+            try:
+                await hass.async_add_executor_job(client.request_shadow)
+            except Exception:
+                # The underlying MQTT error may contain private topic metadata.
+                _LOGGER.warning("Powertech periodic shadow refresh failed")
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Powertech PW200."""
     try:
         client = await hass.async_add_executor_job(_create_client, hass, entry)
-    except (FileNotFoundError, PermissionError, ssl.SSLError) as err:
+    except (FileNotFoundError, PermissionError, ssl.SSLError):
+        # Core may log the chained exception; TLS errors can include private paths.
+        # Preserve the permanent vs retryable classification without raw detail.
         raise ConfigEntryError(
             "Powertech certificate, key, or CA file is missing, unreadable, or invalid"
-        ) from err
-    except OSError as err:
-        raise ConfigEntryError("Powertech TLS credentials could not be loaded") from err
+        ) from None
+    except OSError:
+        raise ConfigEntryError("Powertech TLS credentials could not be loaded") from None
 
     try:
         await hass.async_add_executor_job(client.start)
-    except ssl.SSLError as err:
+    except ssl.SSLError:
         await _async_stop_client_safely(hass, client)
         raise ConfigEntryError(
             "Powertech TLS connection failed because the configured certificate or key was rejected"
-        ) from err
-    except OSError as err:
+        ) from None
+    except OSError:
         await _async_stop_client_safely(hass, client)
         raise ConfigEntryNotReady(
             "Powertech AWS IoT endpoint is temporarily unavailable"
-        ) from err
+        ) from None
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = client
+    client.status_feedback_enabled = True
 
     try:
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -117,24 +132,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     changes["new_connections"] = current_connections
             registry.async_update_device(device.id, **changes)
         except Exception:
-            _LOGGER.exception("Could not refresh Powertech device registry metadata")
+            _LOGGER.error("Could not refresh Powertech device registry metadata")
 
     remove_registry_listener = client.add_listener(_sync_device_registry)
     hass.data[DOMAIN][entry.entry_id + "_remove_registry_listener"] = remove_registry_listener
     _sync_device_registry()
 
-    async def _periodic_shadow_refresh() -> None:
-        """Refresh the shadow periodically so idle-state metadata stays current."""
-        interval = int(entry.options.get(CONF_REFRESH_INTERVAL, DEFAULT_REFRESH_INTERVAL))
-        while True:
-            await asyncio.sleep(max(15, interval))
-            if client.is_connected:
-                await hass.async_add_executor_job(client.request_shadow)
-
+    interval = int(entry.options.get(CONF_REFRESH_INTERVAL, DEFAULT_REFRESH_INTERVAL))
     entry.async_create_background_task(
         hass,
-        _periodic_shadow_refresh(),
+        _async_periodic_shadow_refresh(hass, client, interval),
         f"{DOMAIN}_{entry.entry_id}_shadow_refresh",
+    )
+    entry.async_create_background_task(
+        hass, client.status_poller.run(hass.async_add_executor_job),
+        f"{DOMAIN}_{entry.entry_id}_status_poll",
     )
     return True
 

@@ -72,6 +72,10 @@
       "cannot_connect": "Could not complete provisioning because the Powertech backend could not be reached.",
       "provision_failed": "Automatic provisioning failed unexpectedly.",
       "reconfigure_successful": "Powertech Gate was reconfigured successfully.",
+      "reconfigure_rolled_back": "Reconfiguration failed. The previous configuration was restored and reloaded.",
+      "reconfigure_rollback_failed": "Reconfiguration failed. The previous configuration was restored, but could not be reloaded. Both credential pairs were retained. Check the integration before retrying.",
+      "reconfigure_update_failed": "The configuration data could not be reliably saved or restored. Both credential pairs were retained. Check the current integration configuration before retrying.",
+      "reconfigure_conflict": "The configuration changed during reconfiguration. No further changes were made. Check the current integration configuration before retrying.",
       "unsupported_protocol": "The device has an AWS IoT endpoint, but the required Powertech gate DEV INFO / DEV STATUS shadow fields were not received. Gate control was not enabled for safety."
     }
   },
@@ -90,6 +94,14 @@
       },
       "wifi_mac": {
         "name": "Wi-Fi MAC"
+      },
+      "position": {
+        "name": "Controller position"
+      }
+    },
+    "binary_sensor": {
+      "gate_state": {
+        "name": "Gate state"
       }
     }
   },
