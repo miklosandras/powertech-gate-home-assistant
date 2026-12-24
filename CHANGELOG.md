@@ -9,6 +9,7 @@ This is not a confirmed compatibility fix.
 - Skip automatic AWS provisioning for explicitly Bluetooth-only or Tuya device records without an AWS endpoint. Missing, unknown, conflicting or endpoint-bearing records retain the existing passive validation path.
 - Preserve the existing AWS Thing UUID, MQTT topics, shadow/PIN validation, movement commands and already-configured runtime behavior.
 - Add offline regression coverage for numeric and string type codes, aliases, untrusted metadata, shared-device records and supported model discovery.
+- Pin the CI-only Bluetooth fixture dependency to the previously successful habluetooth version; runtime dependencies are unchanged.
 
 No hardware or live cloud testing was performed for this change. A successful read of the required shadow fields is still required before automatic gate control can be enabled.
 

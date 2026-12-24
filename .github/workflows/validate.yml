@@ -58,7 +58,10 @@ jobs:
         with:
           python-version: "3.14"
       - name: Install pinned test dependencies
-        run: python -m pip install "pytest-homeassistant==2026.12.2" "paho-mqtt==2.1.0"
+        # The 2026.12.2 test fixture patches habluetooth.util.recover_adapter.
+        # 10.0.1 removed it; 9.0.0 was verified in the 2026-12-16 CI run.
+        # This pin affects only CI, not the integration's runtime requirements.
+        run: python -m pip install "pytest-homeassistant==2026.12.2" "paho-mqtt==2.1.0" "habluetooth==9.0.0"
       - name: Test config entry and entities without network access
         # Install dependencies above, then remove network access for the entire
         # test process (including native extensions and allowed local queries).

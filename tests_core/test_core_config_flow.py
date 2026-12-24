@@ -267,6 +267,7 @@ async def test_non_aws_discovery_does_not_provision(hass, monkeypatch, tmp_path,
     validate_files.assert_not_called()
     assert not transports
     hass.config_entries.flow.async_abort(result["flow_id"])
+    await hass.async_block_till_done()
 
 
 async def test_wbt_uuid_type_without_endpoint_still_requires_pin(hass, monkeypatch, tmp_path):
@@ -281,7 +282,10 @@ async def test_wbt_uuid_type_without_endpoint_still_requires_pin(hass, monkeypat
     provision.certificate.assert_called_once_with(TOKEN)
     candidate, = transports
     assert_candidate_stopped(candidate)
+    pair, = provision.pairs
     hass.config_entries.flow.async_abort(result["flow_id"])
+    await hass.async_block_till_done()
+    assert await hass.async_add_executor_job(candidate_removed, pair)
 
 
 async def test_account_config_flow_requires_correct_pin(hass, monkeypatch, caplog, tmp_path):
