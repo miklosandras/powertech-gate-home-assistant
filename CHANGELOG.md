@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.17-beta.1 (diagnostic prerelease candidate)
+
+Investigate the persistent default-shadow 404 reported for PS19001 / P4.0 (#19).
+This is not a confirmed compatibility fix.
+
+- Log the normalized, allow-listed backend UUID type and communication transport in discovery and selected-candidate diagnostics. The mapping is based on offline inspection of EyeOpen Android V3.5.3 (not the reporter's V3.6.1).
+- Skip automatic AWS provisioning for explicitly Bluetooth-only or Tuya device records without an AWS endpoint. Missing, unknown, conflicting or endpoint-bearing records retain the existing passive validation path.
+- Preserve the existing AWS Thing UUID, MQTT topics, shadow/PIN validation, movement commands and already-configured runtime behavior.
+- Add offline regression coverage for numeric and string type codes, aliases, untrusted metadata, shared-device records and supported model discovery.
+
+No hardware or live cloud testing was performed for this change. A successful read of the required shadow fields is still required before automatic gate control can be enabled.
+
 ## 0.9.16
 
 Promote the 0.9.16-rc.1 integration code unchanged except for version and documentation. The maintainer reported that the release candidate worked well in their own Home Assistant installation. This is a limited real-world acceptance report, not a comprehensive hardware, cloud or safety certification.

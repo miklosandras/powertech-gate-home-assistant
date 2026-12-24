@@ -249,6 +249,41 @@ def assert_candidate_stopped(transport):
     assert not transport.rejected
 
 
+@pytest.mark.parametrize("uuid_type", ("6", "TUYA"))
+async def test_non_aws_discovery_does_not_provision(hass, monkeypatch, tmp_path, uuid_type):
+    """The actual config flow must not create credentials for non-AWS records."""
+    _, request, provision, validate_files, transports = install_account_fakes(monkeypatch, tmp_path)
+    request.return_value = {"admin_devices": [
+        {"uuid": THING, "device_type": "PS19001", "uuid_type": uuid_type},
+    ]}
+    result = await account_flow(hass)
+    assert result["type"] == FlowResultType.FORM
+    assert result["step_id"] == "account"
+    assert result["errors"]["base"] == "no_devices"
+    assert not hass.config_entries.async_entries(DOMAIN)
+    provision.assert_not_called()
+    provision.certificate.assert_not_called()
+    provision.attach_policy.assert_not_called()
+    validate_files.assert_not_called()
+    assert not transports
+    hass.config_entries.flow.async_abort(result["flow_id"])
+
+
+async def test_wbt_uuid_type_without_endpoint_still_requires_pin(hass, monkeypatch, tmp_path):
+    """The AWS transport code is not a substitute for passive/PIN validation."""
+    _, request, provision, _, transports = install_account_fakes(monkeypatch, tmp_path)
+    request.return_value = {"admin_devices": [
+        {"uuid": THING, "device_type": "PS19001", "uuid_type": "5"},
+    ]}
+    result = await account_flow(hass)
+    assert result["type"] == FlowResultType.FORM and result["step_id"] == "pin"
+    assert not hass.config_entries.async_entries(DOMAIN)
+    provision.certificate.assert_called_once_with(TOKEN)
+    candidate, = transports
+    assert_candidate_stopped(candidate)
+    hass.config_entries.flow.async_abort(result["flow_id"])
+
+
 async def test_account_config_flow_requires_correct_pin(hass, monkeypatch, caplog, tmp_path):
     """No config entry until the real shadow PIN is matched."""
     caplog.set_level(logging.DEBUG, logger=config_flow.__name__)

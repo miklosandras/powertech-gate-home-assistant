@@ -95,6 +95,13 @@ An `iot_endpoint` field in the initial device-list record is optional: during
 automatic onboarding, certificate provisioning returns the authoritative AWS
 IoT endpoint. Devices are still subject to passive protocol validation.
 
+Starting with 0.9.17-beta.1, the integration recognizes explicitly Bluetooth-only
+(`uuid_type=6` / `WBT01_ONLY_BT`) and Tuya (`7`, `8`, `9` / `TUYA`) records
+without an AWS endpoint and excludes them from AWS automatic setup. This avoids
+unnecessary certificate provisioning. Unknown, missing, conflicting or
+endpoint-bearing records still use the existing validation flow. The known
+`5` / `WBT01` type indicates the AWS transport, not verified gate compatibility.
+
 For directly owned devices, the UUID is returned on the device record.
 For shared devices, Powertech may return a share wrapper and place the actual
 device record inside the vendor field named `devies_info`. Version 0.9.1 and
@@ -289,6 +296,13 @@ In v0.9.5+, the second message logs only the numeric AWS rejection code, or
 `None` when no valid numeric code was returned. For example, a 403 can indicate
 an access-policy problem and a 404 can indicate a missing or unavailable shadow;
 these are diagnostic clues, not confirmed causes for any specific device.
+
+For persistent 404 reports (including PS19001 / P4.0, issue #19), also check
+`uuid_type` and `uuid_transport` in the privacy-safe discovery or selected
+candidate log lines. The 0.9.17-beta.1 diagnostic mapping is based on the
+EyeOpen Android V3.5.3 client. It does not establish that the newer app
+or every firmware uses the same transport. A cloud status label in the
+mobile app might be cached; it is not proof of a fresh AWS shadow response.
 
 Automatic control requires both `DEV INFO` and `DEV STATUS` from the AWS IoT
 shadow. Do not bypass passive validation to enable gate movement. If reporting

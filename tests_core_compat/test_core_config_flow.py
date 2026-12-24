@@ -3,6 +3,8 @@
 from tests_core.test_core_config_flow import (
     test_account_abort_during_preparation_cleans_after_validation,
     test_account_config_flow_requires_correct_pin,
+    test_non_aws_discovery_does_not_provision,
+    test_wbt_uuid_type_without_endpoint_still_requires_pin,
     test_invalid_reported_pin_rejects_account_flow,
     test_reconfigure_rechecks_pin_after_successful_wait,
     test_legacy_entry_keeps_defaults_and_options,
@@ -32,6 +34,8 @@ from tests_core.test_core_config_flow import (
 __all__ = [
     "test_account_abort_during_preparation_cleans_after_validation",
     "test_account_config_flow_requires_correct_pin",
+    "test_non_aws_discovery_does_not_provision",
+    "test_wbt_uuid_type_without_endpoint_still_requires_pin",
     "test_invalid_reported_pin_rejects_account_flow",
     "test_reconfigure_rechecks_pin_after_successful_wait",
     "test_legacy_entry_keeps_defaults_and_options",

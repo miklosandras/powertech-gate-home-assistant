@@ -292,6 +292,60 @@ def _safe_discovery_type(value: object) -> str | int | None:
     return None
 
 
+# EyeOpen Android V3.5.3 normalizes these backend UUID type codes before
+# choosing the connection implementation. This is diagnostic evidence, not
+# proof that an individual device exposes the legacy WBT shadow.
+_UUID_TYPE_KEYS = ("uuid_type", "uuidType", "UUIDType")
+_UUID_TYPE_NAMES = {
+    1: "OURANOS",
+    2: "IPCam",
+    3: "DoorBell",
+    4: "APHCAM",
+    5: "WBT01",
+    6: "WBT01_ONLY_BT",
+    7: "TUYA",
+    8: "TUYA",
+    9: "TUYA",
+}
+_UUID_TRANSPORTS = {
+    "WBT01": "aws_wbt",
+    "WBT01_ONLY_BT": "bluetooth_only",
+    "TUYA": "tuya",
+}
+
+
+def _safe_uuid_type(value: object) -> str | int | None:
+    """Retain only bounded values and exact UUID type names/codes."""
+    if type(value) is str:
+        if value in ("1", "2", "3", "4", "5", "6", "7", "8", "9"):
+            return int(value)
+        if value in _UUID_TYPE_NAMES.values():
+            return value
+    return _safe_discovery_type(value)
+
+
+def _uuid_type_metadata(item: dict) -> tuple[str | int | None, str]:
+    """Classify a device without exposing arbitrary backend type strings.
+
+    Missing, unknown and conflicting aliases never imply a non-AWS device.
+    In particular, do not select a transport from the gate model name.
+    """
+    values = [
+        item[key] for key in _UUID_TYPE_KEYS
+        if key in item and item[key] not in (None, "")
+    ]
+    if not values:
+        return None, "missing"
+
+    safe_values = [_safe_uuid_type(value) for value in values]
+    names = [_UUID_TYPE_NAMES.get(value, value) for value in safe_values]
+    if None in names or any(name not in _UUID_TYPE_NAMES.values() for name in names):
+        return safe_values[0], "unknown"
+    if len(set(names)) != 1:
+        return safe_values[0], "conflicting"
+    return safe_values[0], _UUID_TRANSPORTS.get(names[0], "other_known")
+
+
 def _redact_device_for_debug(item: dict) -> dict:
     """Return only non-secret device discovery metadata for logs."""
     if not isinstance(item, dict):
@@ -329,6 +383,7 @@ def _redact_device_for_debug(item: dict) -> dict:
         embedded_items = 0
         embedded_identifier_candidates = []
 
+    uuid_type, uuid_transport = _uuid_type_metadata(item)
     return {
         "keys": sorted(_DISCOVERY_LOG_KEYS.intersection(item)),
         "unknown_key_count": len(set(item) - _DISCOVERY_LOG_KEYS),
@@ -339,7 +394,8 @@ def _redact_device_for_debug(item: dict) -> dict:
             or item.get("device_uuid")
         ),
         "identifier_candidates": _identifier_candidates_for_debug(item),
-        "uuid_type": _safe_discovery_type(_device_value(item, "uuid_type", "uuidType", "UUIDType")),
+        "uuid_type": uuid_type,
+        "uuid_transport": uuid_transport,
         "device_type": _safe_discovery_type(_device_value(
             item, "devies_type", "devices_type", "device_type", "deviceType",
         )),
@@ -523,12 +579,20 @@ def get_devices(access_token: str) -> list[PowertechDevice]:
                     "product_type",
                     "productType",
                 )
-                uuid_type = _device_value(
-                    item,
-                    "uuid_type",
-                    "uuidType",
-                    "UUIDType",
-                )
+                uuid_type = _device_value(item, *_UUID_TYPE_KEYS)
+                safe_uuid_type, uuid_transport = _uuid_type_metadata(item)
+
+                # Explicit Bluetooth-only or Tuya records without an AWS
+                # endpoint do not need AWS certificate provisioning. Preserve
+                # the existing passive validation path for missing, unknown,
+                # conflicting or endpoint-bearing records.
+                if uuid_transport in ("bluetooth_only", "tuya") and not endpoint:
+                    _LOGGER.debug(
+                        "Powertech discovery skipped non-AWS transport; "
+                        "fingerprint=%s uuid_type=%s uuid_transport=%s",
+                        _fingerprint(uuid), safe_uuid_type, uuid_transport,
+                    )
+                    continue
 
                 friendly_name = custom_names.get(uuid)
                 if not friendly_name and bucket == "share_devices":
@@ -553,9 +617,12 @@ def get_devices(access_token: str) -> list[PowertechDevice]:
 
                 _LOGGER.debug(
                     "Powertech selected AWS Thing identifier source=uuid "
-                    "fingerprint=%s alternative_identifier_candidates=%s",
+                    "fingerprint=%s alternative_identifier_candidates=%s "
+                    "uuid_type=%s uuid_transport=%s",
                     _fingerprint(uuid),
                     _identifier_candidates_for_debug(item),
+                    safe_uuid_type,
+                    uuid_transport,
                 )
 
                 devices.append(
