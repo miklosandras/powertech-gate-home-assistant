@@ -57,6 +57,7 @@
       "invalid_auth": "Hibás felhasználónév vagy jelszó.",
       "cannot_connect": "Nem sikerült kapcsolódni a Powertech szerveréhez.",
       "no_devices": "Nem található kompatibilis Powertech/EyeOpen AWS IoT kapueszköz.",
+      "unsupported_ouranos": "A fiókban OURANOS (TUTK P2P) eszköz található, de nincs alkalmas AWS-kapueszköz. Az OURANOS még nem támogatott; nem készült AWS-tanúsítvány. A meglévő EyeOpen-párosítást ne módosítsd.",
       "unknown": "Váratlan hiba történt.",
       "file_not_found": "Egy vagy több tanúsítványfájl nem található.",
       "invalid_certificate": "A tanúsítvány, privát kulcs vagy CA nem tölthető be.",

@@ -97,10 +97,15 @@ IoT endpoint. Devices are still subject to passive protocol validation.
 
 Starting with 0.9.17-beta.1, the integration recognizes explicitly Bluetooth-only
 (`uuid_type=6` / `WBT01_ONLY_BT`) and Tuya (`7`, `8`, `9` / `TUYA`) records
-without an AWS endpoint and excludes them from AWS automatic setup. This avoids
-unnecessary certificate provisioning. Unknown, missing, conflicting or
-endpoint-bearing records still use the existing validation flow. The known
-`5` / `WBT01` type indicates the AWS transport, not verified gate compatibility.
+without an AWS endpoint and excludes them from AWS automatic setup. Beta.2
+also recognizes `1` / `OURANOS` as `ouranos_p2p` (TUTK IOTC/RDT) and excludes
+unambiguous records with no AWS endpoint, including the reported PS19001 / P4.0
+in [issue #19](https://github.com/miklosandras/powertech-gate-home-assistant/issues/19).
+If no eligible AWS candidate remains and OURANOS was found, setup reports that
+OURANOS is not yet supported without creating AWS credentials. Unknown, missing,
+conflicting or endpoint-bearing records still use the existing validation flow.
+The known `5` / `WBT01` type indicates AWS transport, not verified gate
+compatibility. See [OURANOS transport investigation](OURANOS_TRANSPORT.md).
 
 For directly owned devices, the UUID is returned on the device record.
 For shared devices, Powertech may return a share wrapper and place the actual
@@ -299,10 +304,11 @@ these are diagnostic clues, not confirmed causes for any specific device.
 
 For persistent 404 reports (including PS19001 / P4.0, issue #19), also check
 `uuid_type` and `uuid_transport` in the privacy-safe discovery or selected
-candidate log lines. The 0.9.17-beta.1 diagnostic mapping is based on the
-EyeOpen Android V3.5.3 client. It does not establish that the newer app
-or every firmware uses the same transport. A cloud status label in the
-mobile app might be cached; it is not proof of a fresh AWS shadow response.
+candidate log lines. The reporter of #19 confirmed UUID type 1; offline
+inspection of EyeOpen Android V3.6.1 shows that OURANOS selects a TUTK P2P
+connection instead of WBT01 AWS. Beta.2 detects this case before provisioning.
+It is not a P2P implementation or hardware compatibility confirmation. A cloud
+status label in the app might be cached; it is not proof of a fresh state read.
 
 Automatic control requires both `DEV INFO` and `DEV STATUS` from the AWS IoT
 shadow. Do not bypass passive validation to enable gate movement. If reporting

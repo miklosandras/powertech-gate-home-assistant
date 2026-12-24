@@ -249,8 +249,12 @@ def assert_candidate_stopped(transport):
     assert not transport.rejected
 
 
-@pytest.mark.parametrize("uuid_type", ("6", "TUYA"))
-async def test_non_aws_discovery_does_not_provision(hass, monkeypatch, tmp_path, uuid_type):
+@pytest.mark.parametrize(("uuid_type", "error"), (
+    ("6", "no_devices"), ("TUYA", "no_devices"),
+    (1, "unsupported_ouranos"), ("1", "unsupported_ouranos"),
+    ("OURANOS", "unsupported_ouranos"),
+))
+async def test_non_aws_discovery_does_not_provision(hass, monkeypatch, tmp_path, uuid_type, error):
     """The actual config flow must not create credentials for non-AWS records."""
     _, request, provision, validate_files, transports = install_account_fakes(monkeypatch, tmp_path)
     request.return_value = {"admin_devices": [
@@ -259,7 +263,7 @@ async def test_non_aws_discovery_does_not_provision(hass, monkeypatch, tmp_path,
     result = await account_flow(hass)
     assert result["type"] == FlowResultType.FORM
     assert result["step_id"] == "account"
-    assert result["errors"]["base"] == "no_devices"
+    assert result["errors"]["base"] == error
     assert not hass.config_entries.async_entries(DOMAIN)
     provision.assert_not_called()
     provision.certificate.assert_not_called()
@@ -271,10 +275,11 @@ async def test_non_aws_discovery_does_not_provision(hass, monkeypatch, tmp_path,
 
 
 async def test_wbt_uuid_type_without_endpoint_still_requires_pin(hass, monkeypatch, tmp_path):
-    """The AWS transport code is not a substitute for passive/PIN validation."""
+    """A mixed account keeps WBT candidates, but still requires PIN validation."""
     _, request, provision, _, transports = install_account_fakes(monkeypatch, tmp_path)
     request.return_value = {"admin_devices": [
         {"uuid": THING, "device_type": "PS19001", "uuid_type": "5"},
+        {"uuid": "synthetic-ouranos", "device_type": "PS19001", "uuid_type": "1"},
     ]}
     result = await account_flow(hass)
     assert result["type"] == FlowResultType.FORM and result["step_id"] == "pin"
@@ -468,6 +473,30 @@ async def assert_old_entry_unchanged(hass, entry, data, options, transport):
     pair = (data["cert_path"], data["key_path"])
     assert await hass.async_add_executor_job(read_pair, pair) == (OLD_CERTIFICATE, OLD_KEY)
     assert entry.state is ConfigEntryState.LOADED and not transport.stopped
+
+
+async def test_reconfigure_ouranos_keeps_existing_entry(hass, monkeypatch, tmp_path):
+    """An OURANOS-only account must not replace the live AWS credentials."""
+    entry, _, transports = await setup_old_entry(hass, monkeypatch, tmp_path)
+    original_data = dict(entry.data)
+    original_options = dict(entry.options)
+    _, request, provision, validate_files, _ = install_account_fakes(
+        monkeypatch, tmp_path, existing=transports)
+    request.return_value = {"admin_devices": [
+        {"uuid": THING, "device_type": "PS19001", "uuid_type": "1"},
+    ]}
+    result = await start_reconfigure(hass, entry)
+    assert result["type"] == FlowResultType.FORM
+    assert result["step_id"] == "reconfigure"
+    assert result["errors"]["base"] == "unsupported_ouranos"
+    provision.assert_not_called()
+    provision.certificate.assert_not_called()
+    provision.attach_policy.assert_not_called()
+    validate_files.assert_not_called()
+    assert len(transports) == 1
+    await assert_old_entry_unchanged(hass, entry, original_data, original_options, transports[0])
+    hass.config_entries.flow.async_abort(result["flow_id"])
+    await hass.async_block_till_done()
 
 
 async def test_reconfigure_pin_preserves_entry_until_verified(hass, monkeypatch, tmp_path):

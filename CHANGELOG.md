@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.17-beta.2 (diagnostic prerelease candidate)
+
+- Identify OURANOS (UUID type 1, TUTK IOTC/RDT P2P) separately after the reporter of [#19](https://github.com/miklosandras/powertech-gate-home-assistant/issues/19#issuecomment-8042822270) confirmed type 1 and persistent AWS Shadow 404. The EyeOpen 3.6.1 connection factory confirms a different transport.
+- Skip unambiguous OURANOS discovery records without an AWS endpoint, before certificate or MQTT setup. When no eligible AWS device remains, show a specific localized unsupported-transport message. Mixed accounts can still set up compatible candidates.
+- Preserve the existing passive validation path for ambiguous and endpoint-bearing records, and keep configured AWS runtime and movement/PIN safeguards unchanged.
+- Document the SDK, authentication, and safety prerequisites for a future separate P2P implementation in [OURANOS_TRANSPORT.md](OURANOS_TRANSPORT.md). No TUTK binaries, dependencies, gate control, or live P2P support are included.
+
 ## 0.9.17-beta.1 (diagnostic prerelease candidate)
 
 Investigate the persistent default-shadow 404 reported for PS19001 / P4.0 (#19).

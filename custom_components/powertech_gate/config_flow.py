@@ -30,6 +30,7 @@ from .backend import (
     InvalidAuth,
     PolicyAttachError,
     PowertechDevice,
+    UnsupportedOuranosTransport,
     discard_candidate_credentials,
     get_devices,
     login,
@@ -364,6 +365,9 @@ class PowertechPW200ConfigFlow(
             except InvalidAuth:
                 errors["base"] = "invalid_auth"
 
+            except UnsupportedOuranosTransport:
+                errors["base"] = "unsupported_ouranos"
+
             except CannotConnect:
                 errors["base"] = "cannot_connect"
 
@@ -683,6 +687,8 @@ class PowertechPW200ConfigFlow(
                 )
             except InvalidAuth:
                 errors["base"] = "invalid_auth"
+            except UnsupportedOuranosTransport:
+                errors["base"] = "unsupported_ouranos"
             except CannotConnect:
                 errors["base"] = "cannot_connect"
             except Exception:

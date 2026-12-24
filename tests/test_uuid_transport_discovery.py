@@ -16,7 +16,8 @@ class UuidTransportDiscoveryTests(unittest.TestCase):
             "aws_wbt": (5, "5", "WBT01"),
             "bluetooth_only": (6, "6", "WBT01_ONLY_BT"),
             "tuya": (7, "7", 8, "8", 9, "9", "TUYA"),
-            "other_known": (1, "1", "OURANOS", 2, "2", "IPCam",
+            "ouranos_p2p": (1, "1", "OURANOS"),
+            "other_known": (2, "2", "IPCam",
                             3, "3", "DoorBell", 4, "4", "APHCAM"),
         }
         for transport, values in mappings.items():
@@ -40,6 +41,8 @@ class UuidTransportDiscoveryTests(unittest.TestCase):
             ({"uuid_type": "SYNTHETIC_SECRET"}, "unknown"),
             ({"uuid_type": "WBT01_OTHER"}, "unknown"),
             ({"uuid_type": "6", "uuidType": "5"}, "conflicting"),
+            ({"uuid_type": "1", "uuidType": "5"}, "conflicting"),
+            ({"uuid_type": "1", "uuidType": "OURANOS"}, "ouranos_p2p"),
             ({"uuid_type": "6", "uuidType": "SYNTHETIC_SECRET"}, "unknown"),
             ({"uuid_type": "5", "uuidType": "WBT01"}, "aws_wbt"),
             ({"uuid_type": "7", "uuidType": 9}, "tuya"),
@@ -58,7 +61,12 @@ class UuidTransportDiscoveryTests(unittest.TestCase):
             {"uuid": "test-tuya-name", "UUIDType": "TUYA"},
             {"uuid": "test-unknown", "uuid_type": "SYNTHETIC_SECRET"},
             {"uuid": "test-missing"},
-            {"uuid": "test-other", "uuid_type": 1},
+            {"uuid": "test-other", "uuid_type": 2},
+            {"uuid": "test-ouranos", "uuid_type": 1},
+            {"uuid": "test-ouranos-name", "UUIDType": "OURANOS"},
+            {"uuid": "test-ouranos-conflict", "uuid_type": "1", "uuidType": "5"},
+            {"uuid": "test-ouranos-endpoint", "uuid_type": "1",
+             "iot_endpoint": "example.invalid"},
             {"uuid": "test-conflict", "uuid_type": "6", "uuidType": 5},
             {"uuid": "test-conflict-unknown", "uuid_type": "6",
              "uuidType": "SYNTHETIC_SECRET"},
@@ -76,6 +84,7 @@ class UuidTransportDiscoveryTests(unittest.TestCase):
         self.assertEqual({device.uuid for device in devices}, {
             "test-aws", "test-unknown", "test-missing", "test-other",
             "test-conflict", "test-conflict-unknown", "test-endpoint",
+            "test-ouranos-conflict", "test-ouranos-endpoint",
         })
         self.assertTrue(all(device.pedestrian_supported for device in devices))
         self.assertEqual({device.uuid: device.endpoint for device in devices}["test-endpoint"],
@@ -84,6 +93,8 @@ class UuidTransportDiscoveryTests(unittest.TestCase):
         self.assertIn("uuid_type=5 uuid_transport=aws_wbt", output)
         self.assertIn("uuid_type=6 uuid_transport=bluetooth_only", output)
         self.assertIn("uuid_transport=tuya", output)
+        self.assertIn("uuid_type=1 uuid_transport=ouranos_p2p", output)
+        self.assertIn("uuid_type=OURANOS uuid_transport=ouranos_p2p", output)
         self.assertIn("uuid_transport=conflicting", output)
         self.assertIn("uuid_transport=missing", output)
         self.assertNotIn("SYNTHETIC_SECRET", output)
@@ -91,9 +102,28 @@ class UuidTransportDiscoveryTests(unittest.TestCase):
         self.assertNotIn("test-aws", output)
         self.assertNotIn("example.invalid", output)
 
+    def test_ouranos_only_account_is_reported_without_provisioning(self):
+        for value in (1, "1", "OURANOS"):
+            with self.subTest(value=value):
+                response = {"admin_devices": [
+                    {"uuid": "SYNTHETIC_OURANOS_SECRET", "device_type": "PS19001",
+                     "uuid_type": value},
+                ]}
+                with patch.object(self.backend, "_request", return_value=response) as request:
+                    with self.assertLogs(self.backend.__name__, level="DEBUG") as logs:
+                        with self.assertRaises(self.backend.UnsupportedOuranosTransport) as caught:
+                            self.backend.get_devices("synthetic-token")
+                request.assert_called_once_with("GET", "/v4.0/user/devices/",
+                                                authorization="Bearer synthetic-token")
+                self.assertIn("uuid_transport=ouranos_p2p", "\n".join(logs.output))
+                self.assertNotIn("SYNTHETIC_OURANOS_SECRET", str(caught.exception))
+                self.assertNotIn("SYNTHETIC_OURANOS_SECRET", "\n".join(logs.output))
+                self.assertNotIn("synthetic-token", "\n".join(logs.output))
+
     def test_nested_shared_candidate_is_classified_and_logged(self):
         response = {"share_devices": [{"devies_info": json.dumps([
             {"uuid": "synthetic-shared-wbt", "uuid_type": "5", "device_type": "PS19001"},
+            {"uuid": "synthetic-shared-ouranos", "uuid_type": "1", "device_type": "PS19001"},
             {"uuid": "synthetic-shared-bt", "uuid_type": "6", "device_type": "PS19001"},
             {"uuid": "synthetic-shared-unknown", "device_type": "PS17066"},
         ])}]}

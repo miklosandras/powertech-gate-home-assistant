@@ -57,6 +57,7 @@
       "invalid_auth": "Invalid username or password.",
       "cannot_connect": "Could not connect to the Powertech backend.",
       "no_devices": "No compatible Powertech/EyeOpen AWS IoT gate device was found.",
+      "unsupported_ouranos": "This account has an OURANOS (TUTK P2P) device but no eligible AWS gate. OURANOS is not supported yet; no AWS certificate was created. Keep the existing EyeOpen pairing.",
       "unknown": "Unexpected error.",
       "file_not_found": "One or more certificate files were not found.",
       "invalid_certificate": "The certificate/private key/CA could not be loaded.",

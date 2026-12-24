@@ -45,6 +45,10 @@ class CannotConnect(PowertechBackendError):
     """Powertech backend cannot be reached."""
 
 
+class UnsupportedOuranosTransport(PowertechBackendError):
+    """Discovery found OURANOS P2P but no eligible AWS candidate."""
+
+
 class CertificateProvisionError(PowertechBackendError):
     """Powertech returned an incomplete certificate response."""
 
@@ -292,9 +296,10 @@ def _safe_discovery_type(value: object) -> str | int | None:
     return None
 
 
-# EyeOpen Android V3.5.3 normalizes these backend UUID type codes before
-# choosing the connection implementation. This is diagnostic evidence, not
-# proof that an individual device exposes the legacy WBT shadow.
+# EyeOpen Android V3.5.3 and V3.6.1 normalize these backend UUID type
+# codes before choosing the connection implementation. Type 1 selects
+# OURANOS (PKRdtConnection / TUTK IOTC-RDT), not WBT01. This table is
+# diagnostic evidence, not proof of working communication with a device.
 _UUID_TYPE_KEYS = ("uuid_type", "uuidType", "UUIDType")
 _UUID_TYPE_NAMES = {
     1: "OURANOS",
@@ -308,6 +313,7 @@ _UUID_TYPE_NAMES = {
     9: "TUYA",
 }
 _UUID_TRANSPORTS = {
+    "OURANOS": "ouranos_p2p",
     "WBT01": "aws_wbt",
     "WBT01_ONLY_BT": "bluetooth_only",
     "TUYA": "tuya",
@@ -539,6 +545,7 @@ def get_devices(access_token: str) -> list[PowertechDevice]:
 
     devices: list[PowertechDevice] = []
     seen: set[str] = set()
+    skipped_ouranos = False
 
     for bucket in ("admin_devices", "user_devices", "share_devices"):
         for raw_item in _iter_device_items(response.get(bucket)):
@@ -582,11 +589,16 @@ def get_devices(access_token: str) -> list[PowertechDevice]:
                 uuid_type = _device_value(item, *_UUID_TYPE_KEYS)
                 safe_uuid_type, uuid_transport = _uuid_type_metadata(item)
 
-                # Explicit Bluetooth-only or Tuya records without an AWS
-                # endpoint do not need AWS certificate provisioning. Preserve
-                # the existing passive validation path for missing, unknown,
-                # conflicting or endpoint-bearing records.
-                if uuid_transport in ("bluetooth_only", "tuya") and not endpoint:
+                # Explicit non-AWS records without an AWS endpoint do not
+                # need AWS provisioning. Preserve passive validation for
+                # ambiguous or endpoint-bearing records. Never infer the
+                # transport from the model name (including PS19001).
+                if (
+                    uuid_transport in ("bluetooth_only", "tuya", "ouranos_p2p")
+                    and not endpoint
+                ):
+                    if uuid_transport == "ouranos_p2p":
+                        skipped_ouranos = True
                     _LOGGER.debug(
                         "Powertech discovery skipped non-AWS transport; "
                         "fingerprint=%s uuid_type=%s uuid_transport=%s",
@@ -655,6 +667,8 @@ def get_devices(access_token: str) -> list[PowertechDevice]:
         "Powertech device list parsed; candidate_devices=%d",
         len(devices),
     )
+    if not devices and skipped_ouranos:
+        raise UnsupportedOuranosTransport("OURANOS P2P transport is not supported")
     return devices
 
 

@@ -71,7 +71,7 @@ class BackendErrorPrivacyTests(unittest.TestCase):
         item = {"uuid": "synthetic-gate", "device_type": SECRET, "uuid_type": SECRET,
                 "product_type": {"private": SECRET}, SECRET: 1,
                 "devies_info": {SECRET: 2, "thing_id": SECRET}}
-        known = {"uuid": "second-gate", "device_type": "PS19001", "uuid_type": 1}
+        known = {"uuid": "second-gate", "device_type": "PS19001", "uuid_type": 5}
         response = {"admin_devices": [item, known], "custom_info": {SECRET: SECRET}}
         with patch.object(self.backend, "_request", return_value=response):
             with self.assertLogs(self.backend.__name__, level="DEBUG") as logs:
